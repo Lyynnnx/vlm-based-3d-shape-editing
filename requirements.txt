@@ -14,3 +14,5 @@ pymeshlab
 networkx
 libigl
 scikit-image
+scikit-learn
+
