@@ -433,133 +433,133 @@ def show_rendered_grid(input_dir="rendered_views", n_views=None, cols=4):
 # Segmentation Masks to 3D Mesh
 # ==============================================================================
 
-# def project_masks_to_3d(mesh, masks_data, width=1008, height=1008, min_views=1, normal_thresh=0.3, frame_scale = 1.2):
-#     """
-#     Projects 2D masks onto a 3D trimesh model using camera parameters with Z-Buffer depth testing.
-#
-#     Parameters:
-#         mesh: trimesh.Trimesh object
-#         masks_data: list or dict containing mask and camera positions.
-#         width, height: Resolution of the rendered views
-#         min_views: Minimum view hits required to mark vertex (set to 2 for strict voting)
-#         normal_thresh: Threshold for back-face culling (0.3 eliminates tangential angles)
-#         frame_scale: How far the camera is from object
-#
-#     Returns:
-#         colored_mesh: trimesh.Trimesh with green highlighted masked vertices
-#         mask_submesh: trimesh.Trimesh submesh of the masked region
-#     """
-#     # Work on triangles: interpolated vertex colors create a green halo on
-#     # neighbouring faces, even when their centres are outside the 2D mask.
-#     face_centers = mesh.triangles_center
-#     face_normals = mesh.face_normals
-#
-#     bounds = mesh.bounds
-#     center = bounds.mean(axis=0)
-#     extent = mesh.extents.max()
-#
-#     half_size = (extent / 2.0) * frame_scale
-#     aspect = width / height
-#
-#     face_hit_count = np.zeros(len(mesh.faces), dtype=int)
-#     face_visible_count = np.zeros(len(mesh.faces), dtype=int)
-#     rel_faces = face_centers - center
-#
-#     ray_mesh = o3d.t.geometry.TriangleMesh(
-#         o3d.core.Tensor(np.asarray(mesh.vertices), dtype=o3d.core.Dtype.Float32),
-#         o3d.core.Tensor(np.asarray(mesh.faces), dtype=o3d.core.Dtype.UInt32),
-#     )
-#     ray_scene = o3d.t.geometry.RaycastingScene()
-#     ray_scene.add_triangles(ray_mesh)
-#
-#     # Unify masks_data into a list of tuples: (mask, eye, up)
-#     items = []
-#     if isinstance(masks_data, dict):
-#         for val in masks_data.values():
-#             if isinstance(val, dict):
-#                 mask = val["mask"]
-#                 eye = np.array(val["eye"], dtype=float)
-#                 up = np.array(val["up"], dtype=float) if "up" in val and val["up"] is not None else None
-#             elif isinstance(val, (tuple, list)):
-#                 mask = val[0]
-#                 eye = np.array(val[1], dtype=float)
-#                 up = np.array(val[2], dtype=float) if len(val) > 2 else None
-#             items.append((mask, eye, up))
-#     elif isinstance(masks_data, (list, tuple)):
-#         for val in masks_data:
-#             if isinstance(val, dict):
-#                 mask = val["mask"]
-#                 eye = np.array(val["eye"], dtype=float)
-#                 up = np.array(val["up"], dtype=float) if "up" in val and val["up"] is not None else None
-#             elif isinstance(val, (tuple, list)):
-#                 mask = val[0]
-#                 eye = np.array(val[1], dtype=float)
-#                 up = np.array(val[2], dtype=float) if len(val) > 2 else None
-#             items.append((mask, eye, up))
-#
-#     for mask_img, eye, up in items:
-#         # Convert mask to boolean numpy array
-#         mask_arr = np.asarray(mask_img)
-#         if mask_arr.ndim == 3:
-#             mask_arr = mask_arr[..., 0]
-#         mask_arr = mask_arr > 0 if mask_arr.dtype == bool else mask_arr > 128
-#         image_height, image_width = mask_arr.shape
-#
-#         # Camera orientation basis
-#         z_cam = (eye - center) / np.linalg.norm(eye - center)
-#
-#         # Auto-detect 'up' vector if missing
-#         if up is None:
-#             if np.abs(z_cam[1]) > 0.99:  # Top or Bottom view
-#                 up = np.array([0.0, 0.0, -1.0]) if z_cam[1] > 0 else np.array([0.0, 0.0, 1.0])
-#             else:
-#                 up = np.array([0.0, 1.0, 0.0])
-#
-#         x_cam = np.cross(up, z_cam)
-#         x_cam /= np.linalg.norm(x_cam)
-#         y_cam = np.cross(z_cam, x_cam)
-#         y_cam /= np.linalg.norm(y_cam)
-#
-#         # 1. Back-face culling (усилен с 0.1 до 0.3)
-#         visible_mask = np.dot(face_normals, z_cam) > normal_thresh
-#
-#         # 2. Project 3D coordinates to NDC & pixels
-#         x_proj = np.dot(rel_faces, x_cam)
-#         y_proj = np.dot(rel_faces, y_cam)
-#
-#         u_ndc = x_proj / (half_size * aspect)
-#         v_ndc = y_proj / half_size
-#
-#         px = np.round((u_ndc + 1.0) / 2.0 * (image_width - 1)).astype(int)
-#         py = np.round((1.0 - v_ndc) / 2.0 * (image_height - 1)).astype(int)
-#         in_frame = (px >= 0) & (px < image_width) & (py >= 0) & (py < image_height)
-#         candidates = np.flatnonzero(visible_mask & in_frame)
-#         if len(candidates) == 0:
-#             continue
-#
-#         # Orthographic rays have the same direction for every image pixel.
-#         origins = face_centers[candidates] + z_cam * (2.0 * extent)
-#         directions = np.broadcast_to(-z_cam, origins.shape)
-#         rays = np.concatenate((origins, directions), axis=1).astype(np.float32)
-#         hits = ray_scene.cast_rays(o3d.core.Tensor(rays))
-#         first_faces = hits['primitive_ids'].numpy()
-#         visible_faces = candidates[first_faces == candidates]
-#         face_visible_count[visible_faces] += 1
-#         face_hit_count[visible_faces] += mask_arr[py[visible_faces], px[visible_faces]]
-#
-#     # Применяем фильтр по количеству ракурсов
-#     masked_faces = (face_hit_count >= min_views)
-#
-#     # --- Color 3D Mesh ---
-#     colored_mesh = mesh.copy()
-#     colors = np.full((len(mesh.faces), 4), [180, 180, 180, 255], dtype=np.uint8)
-#     colors[masked_faces] = [0, 255, 0, 255]
-#     colored_mesh.visual = trimesh.visual.ColorVisuals(mesh=colored_mesh, face_colors=colors)
-#
-#     # --- Extract Mask Submesh ---
-#     mask_submesh = mesh.submesh([masked_faces], append=True)
-#
-#     return colored_mesh, mask_submesh
+def project_masks_to_3d(mesh, masks_data, width=1008, height=1008, min_views=1, normal_thresh=0.3, frame_scale = 1.2):
+    """
+    Projects 2D masks onto a 3D trimesh model using camera parameters with Z-Buffer depth testing.
+
+    Parameters:
+        mesh: trimesh.Trimesh object
+        masks_data: list or dict containing mask and camera positions.
+        width, height: Resolution of the rendered views
+        min_views: Minimum view hits required to mark vertex (set to 2 for strict voting)
+        normal_thresh: Threshold for back-face culling (0.3 eliminates tangential angles)
+        frame_scale: How far the camera is from object
+
+    Returns:
+        colored_mesh: trimesh.Trimesh with green highlighted masked vertices
+        mask_submesh: trimesh.Trimesh submesh of the masked region
+    """
+    # Work on triangles: interpolated vertex colors create a green halo on
+    # neighbouring faces, even when their centres are outside the 2D mask.
+    face_centers = mesh.triangles_center
+    face_normals = mesh.face_normals
+
+    bounds = mesh.bounds
+    center = bounds.mean(axis=0)
+    extent = mesh.extents.max()
+
+    half_size = (extent / 2.0) * frame_scale
+    aspect = width / height
+
+    face_hit_count = np.zeros(len(mesh.faces), dtype=int)
+    face_visible_count = np.zeros(len(mesh.faces), dtype=int)
+    rel_faces = face_centers - center
+
+    ray_mesh = o3d.t.geometry.TriangleMesh(
+        o3d.core.Tensor(np.asarray(mesh.vertices), dtype=o3d.core.Dtype.Float32),
+        o3d.core.Tensor(np.asarray(mesh.faces), dtype=o3d.core.Dtype.UInt32),
+    )
+    ray_scene = o3d.t.geometry.RaycastingScene()
+    ray_scene.add_triangles(ray_mesh)
+
+    # Unify masks_data into a list of tuples: (mask, eye, up)
+    items = []
+    if isinstance(masks_data, dict):
+        for val in masks_data.values():
+            if isinstance(val, dict):
+                mask = val["mask"]
+                eye = np.array(val["eye"], dtype=float)
+                up = np.array(val["up"], dtype=float) if "up" in val and val["up"] is not None else None
+            elif isinstance(val, (tuple, list)):
+                mask = val[0]
+                eye = np.array(val[1], dtype=float)
+                up = np.array(val[2], dtype=float) if len(val) > 2 else None
+            items.append((mask, eye, up))
+    elif isinstance(masks_data, (list, tuple)):
+        for val in masks_data:
+            if isinstance(val, dict):
+                mask = val["mask"]
+                eye = np.array(val["eye"], dtype=float)
+                up = np.array(val["up"], dtype=float) if "up" in val and val["up"] is not None else None
+            elif isinstance(val, (tuple, list)):
+                mask = val[0]
+                eye = np.array(val[1], dtype=float)
+                up = np.array(val[2], dtype=float) if len(val) > 2 else None
+            items.append((mask, eye, up))
+
+    for mask_img, eye, up in items:
+        # Convert mask to boolean numpy array
+        mask_arr = np.asarray(mask_img)
+        if mask_arr.ndim == 3:
+            mask_arr = mask_arr[..., 0]
+        mask_arr = mask_arr > 0 if mask_arr.dtype == bool else mask_arr > 128
+        image_height, image_width = mask_arr.shape
+
+        # Camera orientation basis
+        z_cam = (eye - center) / np.linalg.norm(eye - center)
+
+        # Auto-detect 'up' vector if missing
+        if up is None:
+            if np.abs(z_cam[1]) > 0.99:  # Top or Bottom view
+                up = np.array([0.0, 0.0, -1.0]) if z_cam[1] > 0 else np.array([0.0, 0.0, 1.0])
+            else:
+                up = np.array([0.0, 1.0, 0.0])
+
+        x_cam = np.cross(up, z_cam)
+        x_cam /= np.linalg.norm(x_cam)
+        y_cam = np.cross(z_cam, x_cam)
+        y_cam /= np.linalg.norm(y_cam)
+
+        # 1. Back-face culling (усилен с 0.1 до 0.3)
+        visible_mask = np.dot(face_normals, z_cam) > normal_thresh
+
+        # 2. Project 3D coordinates to NDC & pixels
+        x_proj = np.dot(rel_faces, x_cam)
+        y_proj = np.dot(rel_faces, y_cam)
+
+        u_ndc = x_proj / (half_size * aspect)
+        v_ndc = y_proj / half_size
+
+        px = np.round((u_ndc + 1.0) / 2.0 * (image_width - 1)).astype(int)
+        py = np.round((1.0 - v_ndc) / 2.0 * (image_height - 1)).astype(int)
+        in_frame = (px >= 0) & (px < image_width) & (py >= 0) & (py < image_height)
+        candidates = np.flatnonzero(visible_mask & in_frame)
+        if len(candidates) == 0:
+            continue
+
+        # Orthographic rays have the same direction for every image pixel.
+        origins = face_centers[candidates] + z_cam * (2.0 * extent)
+        directions = np.broadcast_to(-z_cam, origins.shape)
+        rays = np.concatenate((origins, directions), axis=1).astype(np.float32)
+        hits = ray_scene.cast_rays(o3d.core.Tensor(rays))
+        first_faces = hits['primitive_ids'].numpy()
+        visible_faces = candidates[first_faces == candidates]
+        face_visible_count[visible_faces] += 1
+        face_hit_count[visible_faces] += mask_arr[py[visible_faces], px[visible_faces]]
+
+    # Применяем фильтр по количеству ракурсов
+    masked_faces = (face_hit_count >= min_views)
+
+    # --- Color 3D Mesh ---
+    colored_mesh = mesh.copy()
+    colors = np.full((len(mesh.faces), 4), [180, 180, 180, 255], dtype=np.uint8)
+    colors[masked_faces] = [0, 255, 0, 255]
+    colored_mesh.visual = trimesh.visual.ColorVisuals(mesh=colored_mesh, face_colors=colors)
+
+    # --- Extract Mask Submesh ---
+    mask_submesh = mesh.submesh([masked_faces], append=True)
+
+    return colored_mesh, mask_submesh
 
 # ==============================================================================
 # 3d Object Generation From Text
