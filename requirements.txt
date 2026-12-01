@@ -11,6 +11,9 @@ ollama
 scipy
 scipy-stubs
 pymeshlab
+networkx
+libigl
+scikit-image
 scikit-learn
 langchain
 langchain-community

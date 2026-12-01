@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.16)
+project(cgal_hole_fill LANGUAGES CXX)
+find_package(CGAL REQUIRED)
+add_executable(cgal_hole_fill main.cpp)
+target_compile_features(cgal_hole_fill PRIVATE cxx_std_17)
+target_link_libraries(cgal_hole_fill PRIVATE CGAL::CGAL)
