@@ -12,3 +12,5 @@ scipy
 scipy-stubs
 pymeshlab
 scikit-learn
+langchain
+langchain-community
