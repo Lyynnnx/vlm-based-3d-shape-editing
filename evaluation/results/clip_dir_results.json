@@ -1,0 +1,58 @@
+[
+  {
+    "case": "duck_wheel_insertion",
+    "mask_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/insertion_runs/b5c9d06f19be4c92a1708515f6655573_20261201_205409_151708/inserted_component_mask.npz",
+    "source_model_path": "unedited faces from mask archive",
+    "source_caption": "A studio render of a duck with its original wheel and no extra wheel below the left wing.",
+    "target_caption": "A studio render of a duck with an extra functional car wheel mounted below the left wing, in front of the original wheel.",
+    "clip_model": "ViT-L-14-quickgelu:openai",
+    "view_count": 12,
+    "clip_dir_mean": 0.07213207334280014,
+    "clip_dir_std": 0.022015541791915894,
+    "clip_dir_min": 0.04091230034828186,
+    "clip_dir_max": 0.11315206438302994,
+    "positive_view_fraction": 1.0,
+    "per_view_scores": [
+      0.0861874669790268,
+      0.07360793650150299,
+      0.061094965785741806,
+      0.04091230034828186,
+      0.0492146871984005,
+      0.04298602417111397,
+      0.05487972870469093,
+      0.09904495626688004,
+      0.0883888527750969,
+      0.08534439653158188,
+      0.11315206438302994,
+      0.07077151536941528
+    ]
+  },
+  {
+    "case": "duck_beak_deletion",
+    "mask_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/output/hole_filling/b5c9d06f19be4c92a1708515f6655573/duck_deletion_edit_mask.npz",
+    "source_model_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/data_cache/obj_models/b5c9d06f19be4c92a1708515f6655573.obj",
+    "source_caption": "A studio render of a duck with its natural beak intact.",
+    "target_caption": "A studio render of a duck with its beak removed and the opening smoothly closed.",
+    "clip_model": "ViT-L-14-quickgelu:openai",
+    "view_count": 12,
+    "clip_dir_mean": 0.02826310694217682,
+    "clip_dir_std": 0.04875333607196808,
+    "clip_dir_min": -0.08249466121196747,
+    "clip_dir_max": 0.0868053138256073,
+    "positive_view_fraction": 0.8333333333333334,
+    "per_view_scores": [
+      0.056021347641944885,
+      0.03877723217010498,
+      0.0851365178823471,
+      -0.05004541203379631,
+      0.05959857255220413,
+      0.0868053138256073,
+      0.015865277498960495,
+      0.0030164013151079416,
+      0.03610769659280777,
+      0.035881634801626205,
+      0.05448736250400543,
+      -0.08249466121196747
+    ]
+  }
+]
