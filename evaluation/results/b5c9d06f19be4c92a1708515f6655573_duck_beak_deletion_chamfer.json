@@ -1,0 +1,18 @@
+{
+  "case": "duck_beak_deletion",
+  "uid": "b5c9d06f19be4c92a1708515f6655573",
+  "mask_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/output/hole_filling/b5c9d06f19be4c92a1708515f6655573/duck_deletion_edit_mask.npz",
+  "reference_model_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/data_cache/obj_models/b5c9d06f19be4c92a1708515f6655573.obj",
+  "reference_faces": 15486,
+  "edited_total_faces": 55652,
+  "masked_faces": 4066,
+  "unedited_edited_faces": 51586,
+  "sample_count_per_surface": 100000,
+  "common_surface_tolerance": 0.005,
+  "reference_common_coverage": 0.91114,
+  "edited_common_coverage": 0.9894,
+  "chamfer_reference_to_edited_squared": 4.922144137412347e-06,
+  "chamfer_edited_to_reference_squared": 5.271788583660074e-06,
+  "chamfer_distance_squared_sum": 1.019393272107242e-05,
+  "bidirectional_mean_distance": 0.002013595105184114
+}

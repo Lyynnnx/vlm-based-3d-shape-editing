@@ -1,0 +1,16 @@
+{
+  "mask_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/insertion_runs/b5c9d06f19be4c92a1708515f6655573_20261201_205409_151708/inserted_component_mask.npz",
+  "reference_model_path": "/Users/marinazaspa/PycharmProjects/vlm-based-3d-shape-editing/data_cache/obj_models/b5c9d06f19be4c92a1708515f6655573.obj",
+  "reference_faces": 15486,
+  "edited_total_faces": 715275,
+  "masked_faces": 699790,
+  "unedited_edited_faces": 15485,
+  "sample_count_per_surface": 100000,
+  "common_surface_tolerance": 0.005,
+  "reference_common_coverage": 0.98971,
+  "edited_common_coverage": 0.98844,
+  "chamfer_reference_to_edited_squared": 5.241514491596133e-06,
+  "chamfer_edited_to_reference_squared": 5.249703486421375e-06,
+  "chamfer_distance_squared_sum": 1.0491217978017508e-05,
+  "bidirectional_mean_distance": 0.002045022690838236
+}

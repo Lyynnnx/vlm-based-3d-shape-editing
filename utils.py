@@ -565,6 +565,8 @@ def project_masks_to_3d(mesh, masks_data, width=1008, height=1008, min_views=1, 
 # 3d Object Generation From Text
 # ==============================================================================
 COMFY_URL = "http://192.168.178.23:8188"
+PROJECT_ROOT = Path(__file__).resolve().parent
+COMFY_WORKFLOW_DIR = PROJECT_ROOT / "comfyUI_workflows"
 
 def _wait_for_completion(prompt_id, timeout=1000, poll_interval=1.0):
     """
@@ -575,25 +577,49 @@ def _wait_for_completion(prompt_id, timeout=1000, poll_interval=1.0):
     :return: the extracted file
     """
     start = time.time()
+    last_progress = start
+    print(f"Waiting for ComfyUI job {prompt_id}…", flush=True)
 
     while time.time() - start < timeout:
-        r = requests.get(f"{COMFY_URL}/history/{prompt_id}")
+        r = requests.get(f"{COMFY_URL}/history/{prompt_id}", timeout=(5, 30))
         r.raise_for_status()
         history = r.json()
 
-        # When image is generated, it appears in queue
         if prompt_id in history:
             item = history[prompt_id]
-
             status = item.get("status", {})
             if status.get("status_str") == "error":
-                raise RuntimeError(f"ComfyUI error: {status}")
+                raise RuntimeError(f"ComfyUI error for job {prompt_id}: {status}")
+            if status.get("completed", True):
+                print(f"ComfyUI job finished in {time.time() - start:.0f}s", flush=True)
+                return item
 
-            return item
-
+        now = time.time()
+        if now - last_progress >= 15:
+            queue_state = "not listed in the active queue"
+            try:
+                queue_response = requests.get(f"{COMFY_URL}/queue", timeout=(5, 10))
+                queue_response.raise_for_status()
+                queue_data = queue_response.json()
+                for queue_name, label in (("queue_running", "running"), ("queue_pending", "pending")):
+                    entries = queue_data.get(queue_name, [])
+                    if any(len(entry) > 1 and entry[1] == prompt_id for entry in entries):
+                        queue_state = label
+                        break
+            except requests.RequestException as exc:
+                queue_state = f"queue status unavailable ({exc.__class__.__name__})"
+            print(
+                f"ComfyUI is still processing ({now - start:.0f}s elapsed; "
+                f"job state: {queue_state})…",
+                flush=True,
+            )
+            last_progress = now
         time.sleep(poll_interval)
 
-    raise TimeoutError(f"Prompt {prompt_id} did not finish in {timeout} seconds")
+    raise TimeoutError(
+        f"ComfyUI job {prompt_id} did not finish within {timeout}s. "
+        "Check the ComfyUI queue and server console for a failed or stalled node."
+    )
 
 
 def _extract_image_info(history_item, save_node_id="9"):
@@ -628,7 +654,7 @@ def _download_file(file_info, output_path="generated.png"):
     :param output_path: path where the file should be downloaded
     :return: the path to the downloaded file
     """
-    r = requests.get(f"{COMFY_URL}/view", params=file_info)
+    r = requests.get(f"{COMFY_URL}/view", params=file_info, timeout=(5, 120))
     r.raise_for_status()
 
     output_path = Path(output_path)
@@ -674,7 +700,7 @@ def generate_image_from_text(prompt, ollama_host= "192.168.178.23"):
     GENERATING IMAGE FOR PROMPT:
     {prompt}""")
     print(f"enhanced prompt: {enhanced_prompt}")
-    with open("comfyUI_workflows/image_flux2_large_text_to_image.json") as f:
+    with (COMFY_WORKFLOW_DIR / "image_flux2_large_text_to_image.json").open(encoding="utf-8") as f:
         workflow = json.load(f)
 
         # Positive prompt
@@ -700,7 +726,8 @@ def generate_image_from_text(prompt, ollama_host= "192.168.178.23"):
 
     response = requests.post(
         f"{COMFY_URL}/prompt",
-        json={"prompt": workflow}
+        json={"prompt": workflow},
+        timeout=(5, 60),
     )
 
     response.raise_for_status()
@@ -715,7 +742,7 @@ def generate_image_from_text(prompt, ollama_host= "192.168.178.23"):
     # download image
     image_path = _download_file(
         image_info,
-        output_path=f"../generated_images/{image_info['filename']}"
+        output_path=PROJECT_ROOT / "generated_images" / image_info["filename"]
     )
 
     display(IPyImage(filename=str(image_path)))
@@ -732,7 +759,8 @@ def _upload_image(image_path):
         response = requests.post(
             f"{COMFY_URL}/upload/image",
             files={"image": (image_path.name, f)},
-            data={"type": "input", "overwrite": "false"}
+            data={"type": "input", "overwrite": "false"},
+            timeout=(5, 120),
         )
     response.raise_for_status()
     return response.json()
@@ -744,21 +772,32 @@ def generate_3d_object_from_image(image_path):
     :return: path to generated 3d object
     """
     image_info = _upload_image(image_path)
-    with open("comfyUI_workflows/pixal3d_trellis2_image_to_model.json") as f:
+    with (COMFY_WORKFLOW_DIR / "pixal3d_trellis2_image_to_model.json").open(encoding="utf-8") as f:
         workflow = json.load(f)
     # set the image path in 3d object generation workflow
     workflow["122"]["inputs"]["image"] = image_info["name"]
+    print("Submitting image-to-3D job to ComfyUI…", flush=True)
     response = requests.post(
         f"{COMFY_URL}/prompt",
-        json={"prompt": workflow}
+        json={"prompt": workflow},
+        timeout=(5, 60),
     )
-    # as in image_from_text, download the file, its metadata and download it
+    # Download the generated 3D file after ComfyUI records completion.
     response.raise_for_status()
     prompt_id = response.json()["prompt_id"]
-    history_item = _wait_for_completion(prompt_id)
-    model_info = history_item["outputs"]["322"]["3d"][0]
+    print(f"3D job queued: {prompt_id}", flush=True)
+    history_item = _wait_for_completion(prompt_id, timeout=1800)
+    outputs = history_item.get("outputs", {})
+    model_files = outputs.get("322", {}).get("3d", [])
+    if not model_files:
+        raise RuntimeError(
+            "ComfyUI finished the 3D job but Save3DAdvanced node 322 returned no model. "
+            f"Available output nodes: {list(outputs)}; status: {history_item.get('status', {})}"
+        )
+    model_info = model_files[0]
     model_path = _download_file(
         model_info,
-        "../generated_models/" + model_info["filename"]
+        PROJECT_ROOT / "generated_models" / model_info["filename"]
     )
+    print(f"Saved 3D model: {model_path}", flush=True)
     return model_path

@@ -15,5 +15,9 @@ networkx
 libigl
 scikit-image
 scikit-learn
+<<<<<<< Updated upstream
 langchain
 langchain-community
+=======
+open_clip_torch==3.3.0
+>>>>>>> Stashed changes
