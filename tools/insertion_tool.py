@@ -32,13 +32,14 @@ from utils import _remove_platform_only, render_n_views
 
 # Implementation parameters, not tool inputs. Override with environment variables.
 OLLAMA_HOST = "192.168.178.23"
-MODEL_NAME = os.getenv("INSERTION_VLM_MODEL", "qwen3-vl:8b-instruct")
+# MODEL_NAME = os.getenv("INSERTION_VLM_MODEL", "qwen3-vl:8b-instruct")
+MODEL_NAME = os.getenv("INSERTION_VLM_MODEL", "qwen4:latest")
 FITTING_MODEL = os.getenv("INSERTION_FITTING_MODEL", MODEL_NAME)
 SELECTION_MODE = "selection"  # Qwen selects one of three candidates
 SEED = 42
 
 # Camera/rendering settings.
-N_BASE_VIEWS = 12
+N_BASE_VIEWS = 24
 N_PART_VIEWS = 6
 N_REFERENCE_VIEWS = 3
 BASE_IMAGE_SIZE = 1008
@@ -48,7 +49,7 @@ VIEW_THRESHOLD = 0.3
 MAX_ANCHOR_VIEWS = 6
 ANCHOR_MIN_SAMPLES = 3
 ANCHOR_CLUSTER_RADIUS = 0.2
-MARKER_RADIUS_RATIO = 0.025
+MARKER_RADIUS_RATIO = 0.015
 ANCHOR_VISIBILITY_RADIUS = 30
 REMOVE_BASE_PLATFORM = False  # False for arbitrary GLB models and sequential edits
 
@@ -77,6 +78,12 @@ OUTPUT_ROOT = Path(os.getenv("INSERTION_OUTPUT_DIR", "insertion_runs"))
 debug = True
 PREVIEW_SIZE = 480
 DIAGNOSTIC_SIZE = 640
+_FRONT_VIEW_CACHE = {}
+
+
+def get_cached_front_view(mesh_path: str) -> int | None:
+    """Return the front view chosen for this base mesh, including failed insertions."""
+    return _FRONT_VIEW_CACHE.get(str(Path(mesh_path).expanduser().resolve()))
 
 def _debug_print(*args, **kwargs):
     """Print diagnostics only when the module-level debug flag is enabled."""
@@ -96,7 +103,9 @@ def insertion_tool(
         directions: list[str],
         placement_prompt: str,
         component_name: str | None = None,
-) -> str:
+        front_view: int | None = None,
+        return_metadata: bool = False,
+) -> str | dict:
     """
     Insert an existing component into a base 3D model using VLM-guided fitting.
 
@@ -108,11 +117,14 @@ def insertion_tool(
             attachment location, collision/occlusion, etc.).
         component_name: Short semantic description of the component (e.g. "car wheel");
             defaults to the filename stem if omitted.
+        front_view: 1-based index of the base object's front among the 24 views;
+            when omitted, it is selected once and cached for this mesh.
+        return_metadata: Include the front view with the output path for the agent.
 
     Returns:
         Absolute path to the exported combined GLB scene.
     """
-    initial_path = Path(initial_model_path).expanduser()
+    initial_path = Path(initial_model_path).expanduser().resolve()
     component_path = Path(object_to_add_path).expanduser()
     directions = _normalize_directions(directions)
     if not placement_prompt or not placement_prompt.strip():
@@ -147,6 +159,7 @@ def insertion_tool(
         "ollama_host": OLLAMA_HOST,
         "orientation_model": MODEL_NAME,
         "fitting_model": FITTING_MODEL,
+        "front_view": front_view,
     }
     (run_dir / "config.json").write_text(json.dumps(config_snapshot, indent=2), encoding="utf-8")
     _debug_print(f"Run directory: {run_dir}")
@@ -188,17 +201,23 @@ def insertion_tool(
 
     # 2. Semantic front, object-centric axes, relevant cameras.
     _log_stage("2 / 8 | Semantic orientation and relevant views")
+    if front_view is None:
+        front_view = get_cached_front_view(str(initial_path))
     orientation = _estimate_object_orientation(
         base_mesh_fit, rendered_info, grid_path=str(views_grid_path),
-        ollama_host=OLLAMA_HOST, model_name=MODEL_NAME
+        ollama_host=OLLAMA_HOST, model_name=MODEL_NAME, front_view=front_view
     )
+    front_view = orientation["front_view_idx"] + 1
+    _FRONT_VIEW_CACHE[str(initial_path)] = front_view
+    config_snapshot["front_view"] = front_view
+    (run_dir / "config.json").write_text(json.dumps(config_snapshot, indent=2), encoding="utf-8")
     classified_views = _classify_views(rendered_info, orientation)
     selected_views = _select_relevant_views(classified_views, directions,
                                             threshold=VIEW_THRESHOLD, max_views=MAX_ANCHOR_VIEWS)
     _debug_print("Front view:", orientation["front_view_idx"] + 1)
     _debug_print("Relevant views:", [i + 1 for i in selected_views])
     if not selected_views:
-        raise ValueError("No relevant cameras found")
+        raise ValueError("No surface anchor found: no relevant camera views for attachment")
 
     # 3. Predict attachment points; select a real surface sample from the largest cluster.
     _log_stage("3 / 8 | Attachment point prediction")
@@ -215,12 +234,11 @@ def insertion_tool(
             continue
         if debug:
             fig, ax = plt.subplots(figsize=(4, 4))
-            ax.imshow(Image.open(view_path));
+            ax.imshow(Image.open(view_path))
             ax.scatter(*point_2d, c="red", s=60)
-            ax.set_title(
-                f"Attachment point view {i + 1}");
+            ax.set_title(f"Attachment point view {i + 1}")
             ax.axis("off")
-            plt.show();
+            plt.show()
             plt.close(fig)
         point_3d, normal = _pixel_to_3d(base_mesh_fit, point_2d, eye_pos,
                                         width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
@@ -249,7 +267,8 @@ def insertion_tool(
         anchor_preview = _render_grounding_diagnostic(
             base_mesh_fit, anchor_point, diagnostic_eye, diagnostic_up,
             run_dir / "final_anchor.png", image_size=DIAGNOSTIC_SIZE,
-            frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO
+            frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO,
+            anchor_normal=anchor_normal
         )
         _debug_print("Final 3D anchor")
         _show_image(anchor_preview, PREVIEW_SIZE)
@@ -257,13 +276,13 @@ def insertion_tool(
     # 4. Anchor-marked views and relative bounding boxes (absolute image coordinates).
     _log_stage("4 / 8 | Bounding box prediction")
     anchor_rendered_info = _rerender_scene_with_anchor(
-        mesh=base_mesh_fit, anchor_point=anchor_point, rendered_info=rendered_info,
+        mesh=base_mesh_fit, anchor_point=anchor_point, anchor_normal=anchor_normal,
+        rendered_info=rendered_info,
         output_dir=str(run_dir / "anchor_views"), width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
         frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO
     )
     # Anchor rendering uses combined base + marker bounds; match them for projection.
-    marker = o3d.geometry.TriangleMesh.create_sphere(radius=base_extent * MARKER_RADIUS_RATIO)
-    marker.translate(anchor_point)
+    marker = _create_anchor_marker(base_extent, anchor_point, anchor_normal, MARKER_RADIUS_RATIO)
     render_bbox = (base_o3d + marker).get_axis_aligned_bounding_box()
     render_center = render_bbox.get_center()
     render_extent = render_bbox.get_max_extent()
@@ -307,13 +326,15 @@ def insertion_tool(
             base_mesh_fit, anchor_point, diagnostic_eye, diagnostic_up,
             run_dir / "selected_voxels.png", voxel_points=selected_voxels,
             image_size=DIAGNOSTIC_SIZE, frame_scale=FRAME_SCALE,
-            marker_radius_ratio=MARKER_RADIUS_RATIO
+            marker_radius_ratio=MARKER_RADIUS_RATIO, anchor_normal=anchor_normal
         )
         _debug_print("Selected voxel centers")
         _show_image(voxel_preview, PREVIEW_SIZE)
     fitting_views = _select_fitting_views(relative_bbox_results, selected_views, n_views=N_FITTING_VIEWS)
+    if not fitting_views:
+        raise ValueError("No valid fitting views: no relevant view has a usable insertion bounding box")
     if len(fitting_views) < N_FITTING_VIEWS:
-        raise ValueError(f"Not enough valid fitting views: {len(fitting_views)} / {N_FITTING_VIEWS}")
+        _debug_print(f"Fitting with {len(fitting_views)} / {N_FITTING_VIEWS} relevant views")
     _debug_print("Fitting views:", [v["view_idx"] + 1 for v in fitting_views])
     init_scale, base_rotation, base_translation, attachment_axis_local = _initialize_scale_transform(
         base_mesh_fit, new_object_mesh_fit, selected_voxels, anchor_point, anchor_normal,
@@ -419,7 +440,8 @@ def insertion_tool(
     _debug_print("Final translation:", final_translation)
     _debug_print("Results:", run_dir.resolve())
 
-    return str((run_dir / "final_edited_object.glb").resolve())
+    result_path = str((run_dir / "final_edited_object.glb").resolve())
+    return {"mesh_path": result_path, "front_view": front_view} if return_metadata else result_path
 
 def _normalize_directions(directions: list[str] | str) -> list[str]:
     """Accept e.g. ['left', 'down'] or 'left, down'; preserve the order."""
@@ -723,18 +745,27 @@ def _show_image(path, max_size=480, handle=None, live=False):
         return display(preview, display_id=True) if live else display(preview)
 
 
+def _create_anchor_marker(extent, anchor_point, anchor_normal, radius_ratio):
+    """Draw a small marker embedded in the surface, centered near the true ray hit."""
+    radius = extent * radius_ratio
+    marker = o3d.geometry.TriangleMesh.create_sphere(radius=radius)
+    marker.translate(np.asarray(anchor_point) - _normalize(anchor_normal) * radius * 0.6)
+    marker.compute_vertex_normals()
+    marker.paint_uniform_color([1.0, 0.0, 0.0])
+    return marker
+
+
 def _render_grounding_diagnostic(base_mesh, anchor_point, eye, up, output_path,
+                                 anchor_normal,
                                  voxel_points=None, image_size=640,
-                                 frame_scale=1.8, marker_radius_ratio=0.025):
+                                 frame_scale=1.8, marker_radius_ratio=0.015):
     """Static 3D render: red final anchor, optional cyan selected voxel centers."""
     base = _to_o3d_mesh(base_mesh)
     bbox = base.get_axis_aligned_bounding_box()
     center, extent = bbox.get_center(), float(bbox.get_max_extent())
     half = extent * frame_scale / 2
-    marker = o3d.geometry.TriangleMesh.create_sphere(radius=extent * marker_radius_ratio)
-    marker.translate(anchor_point)
-    marker.compute_vertex_normals()
-    marker.paint_uniform_color([1., 0., 0.])
+    marker = _create_anchor_marker(extent, anchor_point, anchor_normal,
+                                   marker_radius_ratio)
     renderer = o3d.visualization.rendering.OffscreenRenderer(image_size, image_size)
     try:
         material = o3d.visualization.rendering.MaterialRecord()
@@ -783,7 +814,7 @@ def _select_anchor_cluster(
     n_points = len(anchor_points)
 
     if n_points == 0:
-        raise ValueError("No valid anchor points found")
+        raise ValueError("No surface anchor found: every relevant view was rejected or its ray missed")
 
     # Try clustering with progressively relaxed requirements.
     for current_min_samples in range(
@@ -819,7 +850,8 @@ def _select_anchor_cluster(
 
         return anchor_points[best_idx], anchor_normals[best_idx]
 
-    # Fallback: select the medoid of all valid points.
+    # Isolated points still define singleton clusters. Choose the most central
+    # valid point so distant predictions never make clustering fail.
     distances = np.linalg.norm(
         anchor_points[:, None, :] - anchor_points[None, :, :],
         axis=-1
@@ -827,7 +859,7 @@ def _select_anchor_cluster(
 
     best_idx = np.argmin(distances.sum(axis=1))
 
-    _debug_print("WARNING: No consistent cluster found. Using medoid fallback.")
+    _debug_print(f"Anchor clustering: 1/{n_points} points (singleton cluster, medoid fallback)")
 
     return anchor_points[best_idx], anchor_normals[best_idx]
 
@@ -869,38 +901,43 @@ def _estimate_object_orientation(
         rendered_info,
         grid_path,
         ollama_host,
-        model_name="qwen3-vl:8b-instruct"
+        model_name="qwen3-vl:8b-instruct",
+        front_view=None,
 ):
     """Estimate object-centric coordinate axes."""
+    if front_view is None:
+        client = ollama.Client(host=ollama_host)
+        messages = [{"role": "system", "content": FRONT_VIEW_SELECTION_SYSTEM_PROMPT},
+                    {"role": "user", "content": "Identify the most frontal view.",
+                     "images": [str(grid_path)]}]
+        for attempt in range(2):
+            response = client.chat(
+                model=model_name, messages=messages, format="json", think=False,
+                options={"temperature": 0.05, "num_ctx": 32768, "num_predict": 1024},
+            )
+            content = response["message"]["content"]
+            if not content or not content.strip():
+                _debug_print(f"Orientation VLM returned empty content (attempt {attempt + 1}); "
+                             f"done_reason={getattr(response, 'done_reason', None)}")
+                continue
+            try:
+                result = json.loads(content)
+            except json.JSONDecodeError:
+                _debug_print(f"Orientation VLM returned invalid JSON: {content[:500]!r}")
+                continue
+            if isinstance(result, dict) and type(result.get("front_view")) is int:
+                front_view = result["front_view"]
+                _debug_print("Orientation VLM response:", result)
+                break
+            _debug_print("Orientation VLM returned an invalid front view:", result)
+        if front_view is None:
+            raise ValueError("Could not determine front view: orientation VLM returned no valid JSON")
+    else:
+        _debug_print(f"Using cached front view: {front_view}")
 
-    client = ollama.Client(host=ollama_host)
-
-    response = client.chat(
-        model=model_name,
-        messages=[
-            {
-                "role": "system",
-                "content": FRONT_VIEW_SELECTION_SYSTEM_PROMPT
-            },
-            {
-                "role": "user",
-                "content": "Identify the most frontal view.",
-                "images": [str(grid_path)]
-            }
-        ],
-        format="json",
-        options={
-            "temperature": 0.05,
-            "num_ctx": 16384
-        }
-    )
-
-    result = json.loads(response["message"]["content"])
-    _debug_print("VLM response:", result)
-
-    front_idx = int(result["front_view"]) - 1
-
-    # display(Image.open(rendered_info[front_idx][1]))
+    if type(front_view) is not int:
+        raise ValueError(f"Invalid front view index: {front_view!r}")
+    front_idx = front_view - 1
 
     if not 0 <= front_idx < len(rendered_info):
         raise ValueError("Invalid front view index")
@@ -1040,7 +1077,7 @@ def _generate_attachment_point(
         model_name="qwen3-vl:8b-instruct"
 ):
     """Predict a surface attachment point."""
-    reference_images = [element[1] for element in rendered_new_object_info]
+    reference_images = [element[1] for element in rendered_new_object_info[:N_REFERENCE_VIEWS]]
     with Image.open(image_path) as image:
         width, height = image.size
 
@@ -1063,21 +1100,39 @@ def _generate_attachment_point(
             }
         ],
         format="json",
+        think=False,
         options={
             "temperature": 0.1,
             "num_ctx": 16384,
-            "num_predict": 256
+            "num_predict": 1024
         }
     )
 
-    result = json.loads(response["message"]["content"])
+    content = response["message"]["content"]
+    if not content or not content.strip():
+        _debug_print(f"Attachment VLM returned an empty response for {image_path}; "
+                     f"done_reason={getattr(response, 'done_reason', None)}, "
+                     f"eval_count={getattr(response, 'eval_count', None)}")
+        return None
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        _debug_print(f"Attachment VLM returned invalid JSON for {image_path}: {content[:500]!r}")
+        return None
+    _debug_print(f"Attachment VLM response for {image_path}: {result}")
 
-    if not result["is_found"]:
+    if not isinstance(result, dict) or result.get("is_found") is not True:
         return None
 
-    x, y = result["point_2d"]
-    if not all(np.isfinite(v) and 0 <= v <= 1000 for v in (x, y)):
-        raise ValueError(f"Invalid anchor coordinates: {result}")
+    point = result.get("point_2d")
+    if not isinstance(point, (list, tuple)) or len(point) != 2:
+        _debug_print(f"Attachment VLM returned an invalid point for {image_path}: {point!r}")
+        return None
+    x, y = point
+    if not all(isinstance(v, (int, float, np.number)) and not isinstance(v, (bool, np.bool_))
+               and np.isfinite(v) and 0 <= v <= 1000 for v in (x, y)):
+        _debug_print(f"Attachment VLM returned invalid coordinates for {image_path}: {point!r}")
+        return None
 
     return (
         round(x / 1000 * (width - 1)),
@@ -1147,6 +1202,8 @@ def _pixel_to_3d(
 
     anchor_point = origin + t_hit * direction
     anchor_normal = hits["primitive_normals"].numpy()[0]
+    if np.dot(anchor_normal, direction) > 0:
+        anchor_normal = -anchor_normal
 
     return anchor_point, anchor_normal
 
@@ -1204,12 +1261,13 @@ def _rendered_info_to_views(mesh_input, rendered_info):
 def _rerender_scene_with_anchor(
         mesh,
         anchor_point,
+        anchor_normal,
         rendered_info,
         output_dir="rendered_anchor_views",
         width=1008,
         height=1008,
         frame_scale=1.8,
-        marker_radius_ratio=0.025,
+        marker_radius_ratio=0.015,
 ):
     """Render the original mesh with a red attachment marker."""
 
@@ -1220,13 +1278,8 @@ def _rerender_scene_with_anchor(
     extent = bbox.get_max_extent()
 
     # Create a red anchor marker
-    marker = o3d.geometry.TriangleMesh.create_sphere(
-        radius=extent * marker_radius_ratio
-    )
-
-    marker.translate(anchor_point)
-    marker.paint_uniform_color([1.0, 0.0, 0.0])
-    marker.compute_vertex_normals()
+    marker = _create_anchor_marker(extent, anchor_point, anchor_normal,
+                                   marker_radius_ratio)
 
     # Combine geometries after color conversion
     scene = base_mesh + marker

@@ -15,6 +15,7 @@ from prompts import BOUNDING_BOX_GENERATOR_SYSTEM_PROMPT
 from utils import project_masks_to_3d
 
 OLLAMA_HOST = "192.168.178.23"
+SELECTION_MODEL_NAME = "qwen3-vl:8b"
 debug = True
 
 @tool
@@ -41,8 +42,10 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
         try:
             json_output = _generate_bounding_box_for_image(
                 OLLAMA_HOST, view_path_str, feature_to_detect,
-                temperature=0.1, model_name="qwen3-vl:8b"
+                temperature=0.1, model_name=SELECTION_MODEL_NAME
             )
+            if debug:
+                print(f"Selection VLM response for {view_path_str}: {json_output}")
             data = json.loads(json_output)
             if not data.get("is_found") or data.get("bbox_2d") is None:
                 not_found_count += 1

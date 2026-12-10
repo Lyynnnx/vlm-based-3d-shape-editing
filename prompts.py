@@ -147,9 +147,8 @@ OBJECT_PART_GENERATION_PROMPT = """
 A single isolated {part}, presented as a standalone
 3D asset.
 
-The requested component is physically separate,
-with its complete geometry and clearly defined
-attachment boundary.
+Show only this component with its complete geometry.
+Do not include any other object or background scene elements.
 
 Museum-quality reference photography, realistic
 geometry, natural proportions, accurate material

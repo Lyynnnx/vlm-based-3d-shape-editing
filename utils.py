@@ -106,8 +106,14 @@ def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=100
     elif isinstance(mesh_input, trimesh.Trimesh):
         mesh = _convert_trimesh_to_o3d(mesh_input)
     elif isinstance(mesh_input, trimesh.Scene):
-        tmesh = mesh_input.dump(concatenate=True)
-        mesh = _convert_trimesh_to_o3d(tmesh, is_objaverse_model=is_objaverse_model)
+        # Bake each texture into vertex colors before joining geometries.
+        # Concatenating textured meshes first mixes their distinct materials/UVs.
+        mesh = o3d.geometry.TriangleMesh()
+        for part in mesh_input.dump():
+            if isinstance(part, trimesh.Trimesh) and len(part.faces):
+                mesh += _convert_trimesh_to_o3d(part, is_objaverse_model=is_objaverse_model)
+        if not mesh.has_triangles():
+            raise ValueError("Scene contains no renderable triangle meshes")
     else:
         mesh = mesh_input
 

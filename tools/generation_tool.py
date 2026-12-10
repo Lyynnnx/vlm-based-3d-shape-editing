@@ -124,10 +124,10 @@ def _generate_image_from_text(prompt):
     :return: path to generated image
     """
 
-    # set up the workflow so that it uses the prompt of user
+    # Insert only the standalone component name into the image prompt.
     with open(WORKFLOW_IMAGE_PATH, "r", encoding="utf-8") as f:
         workflow = json.load(f)
-        workflow["75:74"]["inputs"]["text"] = OBJECT_PART_GENERATION_PROMPT + prompt
+        workflow["75:74"]["inputs"]["text"] = OBJECT_PART_GENERATION_PROMPT.format(part=prompt.strip())
         workflow["75:73"]["inputs"]["noise_seed"] = random.randint(0, 2**32 - 1) # for random
     response = requests.post(
     f"{COMFY_URL}/prompt",
