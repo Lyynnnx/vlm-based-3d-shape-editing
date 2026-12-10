@@ -7,6 +7,7 @@ rendered_new_object_views/
 generated_images/
 generated_models/
 insertion_runs/
+agent_runs/
 output/
 output
 .DS_Store/
