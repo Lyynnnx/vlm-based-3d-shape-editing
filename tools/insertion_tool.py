@@ -30,15 +30,12 @@ from sklearn.cluster import DBSCAN
 
 from utils import _remove_platform_only, render_n_views
 
-# Implementation parameters, not tool inputs. Override with environment variables.
+# Standalone defaults; the agent can override these for one tool call.
 OLLAMA_HOST = "192.168.178.23"
-# MODEL_NAME = os.getenv("INSERTION_VLM_MODEL", "qwen3-vl:8b-instruct")
 MODEL_NAME = os.getenv("INSERTION_VLM_MODEL", "qwen4:latest")
 FITTING_MODEL = os.getenv("INSERTION_FITTING_MODEL", MODEL_NAME)
-SELECTION_MODE = "selection"  # Qwen selects one of three candidates
+SELECTION_MODE = "selection"
 SEED = 42
-
-# Camera/rendering settings.
 N_BASE_VIEWS = 24
 N_PART_VIEWS = 6
 N_REFERENCE_VIEWS = 3
@@ -51,15 +48,11 @@ ANCHOR_MIN_SAMPLES = 3
 ANCHOR_CLUSTER_RADIUS = 0.2
 MARKER_RADIUS_RATIO = 0.015
 ANCHOR_VISIBILITY_RADIUS = 30
-REMOVE_BASE_PLATFORM = False  # False for arbitrary GLB models and sequential edits
-
-# Initial transform.
+REMOVE_BASE_PLATFORM = False
 VOXEL_RESOLUTION = 64
 VOXEL_PADDING = 0.3
 VOXEL_THRESHOLD = 0.75
 PENETRATION_RATIO = 0.08
-
-# Three-stage fitting. Keep the notebook's reference settings.
 N_FITTING_VIEWS = 3
 FITTING_IMAGE_SIZE = 512
 FITTING_FRAME_SCALE = FRAME_SCALE
@@ -70,16 +63,22 @@ N_ROTATION_ITERATIONS = 3
 INITIAL_ANGLE_STEP = 45
 N_TRANSLATION_ITERATIONS = 3
 INITIAL_TRANSLATION_RATIO = 0.1
-
-# Artifact output and optional diagnostics.
 OUTPUT_ROOT = Path(os.getenv("INSERTION_OUTPUT_DIR", "insertion_runs"))
-# One switch for console logs and notebook/3D previews.
-# Debug mode never changes VLM decisions or the final model.
 debug = True
 PREVIEW_SIZE = 480
 DIAGNOSTIC_SIZE = 640
+ORIENTATION_NUM_CTX = 32768
+ORIENTATION_NUM_PREDICT = 1024
+ORIENTATION_TEMPERATURE = 0.05
+ATTACHMENT_NUM_CTX = 16384
+ATTACHMENT_NUM_PREDICT = 1024
+ATTACHMENT_TEMPERATURE = 0.1
+BBOX_NUM_CTX = 16384
+BBOX_TEMPERATURE = 0.1
+TRANSFORM_NUM_CTX = 16384
+TRANSFORM_NUM_PREDICT = 512
+TRANSFORM_TEMPERATURE = 0.1
 _FRONT_VIEW_CACHE = {}
-
 
 def get_cached_front_view(mesh_path: str) -> int | None:
     """Return the front view chosen for this base mesh, including failed insertions."""
@@ -433,15 +432,24 @@ def insertion_tool(
     _build_candidate_collage(final_view_paths, str(run_dir / "final_collage.png"))
     if debug:
         _show_image(final_view_paths[0], PREVIEW_SIZE)
-    if debug:
-        final_scene.show()
     _debug_print("\nDone. Final scale:", final_scale)
     _debug_print("Final rotation:\n", final_rotation)
     _debug_print("Final translation:", final_translation)
     _debug_print("Results:", run_dir.resolve())
 
     result_path = str((run_dir / "final_edited_object.glb").resolve())
-    return {"mesh_path": result_path, "front_view": front_view} if return_metadata else result_path
+    if not return_metadata:
+        return result_path
+    return {"mesh_path": result_path, "front_view": front_view,
+            "insertion_metadata": {"component_name": component_name, "directions": directions,
+                                   "base_center": base_center.tolist(),
+                                   "left_axis": orientation["left"].tolist(),
+                                   "front_axis": orientation["front"].tolist(),
+                                   "up_axis": orientation["up"].tolist(),
+                                   "anchor_point": anchor_point.tolist(),
+                                   "scale": float(final_scale),
+                                   "rotation": final_rotation.tolist(),
+                                   "translation": final_translation.tolist()}}
 
 def _normalize_directions(directions: list[str] | str) -> list[str]:
     """Accept e.g. ['left', 'down'] or 'left, down'; preserve the order."""
@@ -479,6 +487,11 @@ def _assemble_scene(original_scene: trimesh.Scene, new_scene: trimesh.Scene,
             copied.apply_transform(transform)
             result.add_geometry(copied)
     return result
+
+
+
+
+
 
 
 FRONT_VIEW_SELECTION_SYSTEM_PROMPT = """
@@ -632,7 +645,6 @@ or more visible.
 """,
 }
 
-
 # Internal geometry, grounding, rendering and fitting helpers.
 
 def _ensure_trimesh(mesh_like):
@@ -675,6 +687,10 @@ def _normalize(v, eps=1e-8):
     if n < eps:
         return v
     return v / n
+
+
+
+
 
 
 def _rotation_matrix_from_vectors(a, b):
@@ -913,7 +929,8 @@ def _estimate_object_orientation(
         for attempt in range(2):
             response = client.chat(
                 model=model_name, messages=messages, format="json", think=False,
-                options={"temperature": 0.05, "num_ctx": 32768, "num_predict": 1024},
+                options={"temperature": ORIENTATION_TEMPERATURE, "num_ctx": ORIENTATION_NUM_CTX,
+                         "num_predict": ORIENTATION_NUM_PREDICT},
             )
             content = response["message"]["content"]
             if not content or not content.strip():
@@ -1102,9 +1119,9 @@ def _generate_attachment_point(
         format="json",
         think=False,
         options={
-            "temperature": 0.1,
-            "num_ctx": 16384,
-            "num_predict": 1024
+            "temperature": ATTACHMENT_TEMPERATURE,
+            "num_ctx": ATTACHMENT_NUM_CTX,
+            "num_predict": ATTACHMENT_NUM_PREDICT
         }
     )
 
@@ -1346,8 +1363,8 @@ def _generate_relative_insertion_bbox(
         format="json",
         think=False,
         options={
-            "temperature": 0.1,
-            "num_ctx": 16384
+            "temperature": BBOX_TEMPERATURE,
+            "num_ctx": BBOX_NUM_CTX
         }
     )
 
@@ -1903,7 +1920,8 @@ Candidate IDs follow the order of the images, starting from 1.
                   {"role": "user", "content": f"User request:\n{user_prompt}",
                    "images": [str(p) for p in candidate_collage_paths]}],
         format="json", think=False,
-        options={"temperature": 0.1, "num_ctx": 16384, "num_predict": 512}
+        options={"temperature": TRANSFORM_TEMPERATURE, "num_ctx": TRANSFORM_NUM_CTX,
+                 "num_predict": TRANSFORM_NUM_PREDICT}
     )
     result = json.loads(response["message"]["content"])
     if mode == "ranking":

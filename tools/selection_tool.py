@@ -16,6 +16,11 @@ from utils import project_masks_to_3d
 
 OLLAMA_HOST = "192.168.178.23"
 SELECTION_MODEL_NAME = "qwen3-vl:8b"
+SELECTION_TEMPERATURE = 0.1
+SAM_MODEL_TYPE = "vit_h"
+SAM_WEIGHTS_DIR = "./weights"
+SAM_WEIGHTS_FILENAME = "sam_vit_h_4b8939.pth"
+SAM_WEIGHTS_URL = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth"
 debug = True
 
 @tool
@@ -42,7 +47,7 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
         try:
             json_output = _generate_bounding_box_for_image(
                 OLLAMA_HOST, view_path_str, feature_to_detect,
-                temperature=0.1, model_name=SELECTION_MODEL_NAME
+                temperature=SELECTION_TEMPERATURE, model_name=SELECTION_MODEL_NAME
             )
             if debug:
                 print(f"Selection VLM response for {view_path_str}: {json_output}")
@@ -189,7 +194,7 @@ def _segment_image(image_path: str, x1, y1, x2, y2):
     :return: boolean mask for specific object in the image
     """
     SAM_weights = _download_SAM_weights()
-    model_type = "vit_h"
+    model_type = SAM_MODEL_TYPE
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # load SAM to RAM
@@ -258,13 +263,13 @@ def _download_SAM_weights() -> str:
     """
 
     # prepare the folder for weights
-    weights_dir = "./weights"
+    weights_dir = SAM_WEIGHTS_DIR
     os.makedirs(weights_dir, exist_ok=True)
-    weights_filename = "sam_vit_h_4b8939.pth"
+    weights_filename = SAM_WEIGHTS_FILENAME
     weights_path = os.path.join(weights_dir, weights_filename)
 
     # download the model weights
-    url = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth"
+    url = SAM_WEIGHTS_URL
     if not os.path.exists(weights_path):
         # if weights are not installed yet
         torch.hub.download_url_to_file(url, weights_path)
