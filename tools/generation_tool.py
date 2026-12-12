@@ -10,6 +10,8 @@ import random
 from prompts import OBJECT_PART_GENERATION_PROMPT, PROMPT_ENHANCEMENT_SYSTEM_PROMPT
 
 COMFY_URL = "http://192.168.178.23:8188"
+COMPLETION_TIMEOUT = 1000
+COMPLETION_POLL_INTERVAL = 1.0
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_IMAGE_PATH = (
     PROJECT_ROOT / "comfyUI_workflows" / "image_flux2_text_to_image_9b.json"
@@ -17,8 +19,6 @@ WORKFLOW_IMAGE_PATH = (
 WORKFLOW_OBJECT_PATH = (
     PROJECT_ROOT / "comfyUI_workflows" / "pixal3d_trellis2_image_to_model.json"
 )
-
-
 
 @tool
 def generation_tool(prompt):
@@ -49,7 +49,7 @@ def generation_tool(prompt):
 
 ### Helper functions
 
-def _wait_for_completion(prompt_id, timeout=1000, poll_interval=1.0):
+def _wait_for_completion(prompt_id, timeout=None, poll_interval=None):
     """
     Busy waiting for Comfy UI queue to finish generation
     :param prompt_id: id of image in queue
@@ -57,6 +57,8 @@ def _wait_for_completion(prompt_id, timeout=1000, poll_interval=1.0):
     :param poll_interval: time between requests
     :return:
     """
+    timeout = COMPLETION_TIMEOUT if timeout is None else timeout
+    poll_interval = COMPLETION_POLL_INTERVAL if poll_interval is None else poll_interval
     start = time.time()
 
     while time.time() - start < timeout:

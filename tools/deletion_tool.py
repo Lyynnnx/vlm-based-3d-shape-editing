@@ -43,6 +43,7 @@ debug = True
 
 # Thresholds are taken from the working notebook.
 _MIN_INITIAL_COVERAGE = 0.02
+_MIN_MASK_VIEWS = 1
 _MIN_CLEANUP_COVERAGE = 0.10
 _MAX_FRAGMENT_SIZE_RATIO = 0.15
 _MAX_MEDIAN_DISTANCE_RATIO = 0.02
@@ -268,7 +269,9 @@ def _project_mask(mesh, valid_masks_set):
     if debug:
         _color_report("after subdivision", dense_mesh)
 
-    colored_mesh, mask_submesh = project_masks_to_3d(dense_mesh, valid_masks_set)
+    colored_mesh, mask_submesh = project_masks_to_3d(
+        dense_mesh, valid_masks_set, min_views=_MIN_MASK_VIEWS
+    )
     _show(mask_submesh, "Projected mask")
     _show(colored_mesh, "Projected face colors (debug overlay, NOT the output colors)")
     return dense_mesh, colored_mesh
