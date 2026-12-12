@@ -40,6 +40,7 @@ from utils import project_masks_to_3d
 
 # Optional diagnostics (does not change the public tool inputs).
 debug = True
+DISPLAY_3D_MODELS = False
 
 # Thresholds are taken from the working notebook.
 _MIN_INITIAL_COVERAGE = 0.02
@@ -115,7 +116,7 @@ def deletion_tool(mesh_path, valid_masks_set):
     return str(output_path.resolve())
 
 def _show(mesh_or_scene, label):
-    if not debug:
+    if not debug or not DISPLAY_3D_MODELS:
         return
     print(label)
     try:
@@ -385,7 +386,7 @@ def _remove_masked_faces(dense_mesh, colored_mesh):
         print(f"Cut edges in original mesh: {len(cut_edges)}")
         print(f"Open edges on cleaned mesh: {len(open_edges)}")
         print(f"Remaining cut-boundary edges: {len(boundary_edges)}")
-        if len(boundary_edges):
+        if DISPLAY_3D_MODELS and len(boundary_edges):
             boundary_lines = trimesh.load_path(edited_mesh.vertices[boundary_edges])
             _show(trimesh.Scene([edited_mesh, boundary_lines]), "Deletion boundary")
     return edited_mesh, cut_midpoints

@@ -22,6 +22,8 @@ SAM_WEIGHTS_DIR = "./weights"
 SAM_WEIGHTS_FILENAME = "sam_vit_h_4b8939.pth"
 SAM_WEIGHTS_URL = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth"
 debug = True
+SHOW_PREVIEWS = True
+DISPLAY_3D_MODELS = False
 
 @tool
 def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, rendered_info):
@@ -38,7 +40,6 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
     not_found_count = 0
     error_count = 0
 
-    mesh = trimesh.load_mesh(input_model_mesh_path)
 
     for eye_pos, view_path in rendered_info:
         view_path_str = str(view_path)
@@ -53,13 +54,15 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
                 print(f"Selection VLM response for {view_path_str}: {json_output}")
             data = json.loads(json_output)
             if not data.get("is_found") or data.get("bbox_2d") is None:
+                if debug and SHOW_PREVIEWS:
+                    _visualize_segmentation(view_path_str, None, None, None, None, None)
                 not_found_count += 1
                 print(f"[NOT FOUND] '{feature_to_detect}' on {view_path_str}")
                 continue
 
             xmin, ymin, xmax, ymax = data["bbox_2d"]
             mask = _segment_image(view_path_str, xmin, ymin, xmax, ymax)
-            if debug:
+            if debug and SHOW_PREVIEWS:
                 _visualize_segmentation(
                     image_path=view_path_str, mask=mask,
                     x1=xmin, y1=ymin, x2=xmax, y2=ymax
@@ -76,9 +79,9 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
           f"not_found={not_found_count}, errors={error_count}")
 
     # 4. Проекция на 3D модель и отображение результата
-    if (debug):
+    if debug and DISPLAY_3D_MODELS:
         if valid_masks_set:
-            dense_mesh = mesh.subdivide()
+            dense_mesh = trimesh.load_mesh(input_model_mesh_path).subdivide()
             colored_mesh, mask_submesh = project_masks_to_3d(dense_mesh, valid_masks_set)
             display(mask_submesh.show())
 
@@ -239,7 +242,7 @@ def _visualize_segmentation(image_path: str, mask, x1, y1, x2, y2):
     image = cv2.imread(image_path)
     print("Image size (H, W, C):", image.shape)
     image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-    plt.figure(figsize=(10, 10))
+    fig = plt.figure(figsize=(6, 6))
     plt.imshow(image)  # original image
 
     # apply the mask
@@ -249,12 +252,14 @@ def _visualize_segmentation(image_path: str, mask, x1, y1, x2, y2):
         plt.imshow(overlay)
 
     # Show bounding box
-    plt.gca().add_patch(plt.Rectangle((x1, y1), x2 - x1, y2 - y1,
-                                      edgecolor='yellow', facecolor='none', linewidth=2))
+    if x1 is not None:
+        plt.gca().add_patch(plt.Rectangle((x1, y1), x2 - x1, y2 - y1,
+                                          edgecolor='yellow', facecolor='none', linewidth=2))
 
-    plt.title("Output of SAM including bounding box")
+    plt.title("SAM mask and VLM bounding box" if x1 is not None else "Part not detected")
     plt.axis('off')
     plt.show()
+    plt.close(fig)
 
 def _download_SAM_weights() -> str:
     """

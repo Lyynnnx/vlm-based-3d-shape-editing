@@ -6,6 +6,7 @@ invocation only. Agent graph nodes also use ``TOOL_CALL_OVERRIDES`` below.
 """
 from pathlib import Path
 from typing import TypedDict, Optional, List, Tuple
+from typing_extensions import NotRequired
 from uuid import uuid4
 from contextlib import contextmanager, redirect_stdout
 from copy import deepcopy
@@ -19,7 +20,7 @@ from tools.generation_tool import generation_tool
 from tools.insertion_tool import insertion_tool, get_cached_front_view
 from tools.mirrored_insertion_tool import mirrored_insertion_tool
 from tools.selection_tool import selection_tool
-from utils import project_masks_to_3d, render_n_views
+from utils import measure_removed_region, project_masks_to_3d, render_n_views
 import importlib
 import json
 import numpy as np
@@ -89,6 +90,8 @@ DELETION_MAX_FRAGMENT_SIZE_RATIO = 0.15
 DELETION_MAX_MEDIAN_DISTANCE_RATIO = 0.02
 ALLOWED_INSERTION_DIRECTIONS = {"front", "back", "left", "right", "up", "down"}
 DEBUG = True
+SHOW_PREVIEWS = True
+DISPLAY_3D_MODELS = False
 
 # Insertion tool rendering and selection. Base views are used to find anchors;
 # reference views show the isolated component; fitting views guide placement.
@@ -180,20 +183,21 @@ def _tool_settings() -> dict[str, dict]:
     insertion.update(OLLAMA_HOST=OLLAMA_HOST, MODEL_NAME=INSERTION_MODEL_NAME,
                      FITTING_MODEL=INSERTION_FITTING_MODEL_NAME,
                      SELECTION_MODE=INSERTION_SELECTION_MODE, SEED=INSERTION_SEED,
-                     OUTPUT_ROOT=Path(INSERTION_OUTPUT_ROOT), debug=DEBUG)
+                     OUTPUT_ROOT=Path(INSERTION_OUTPUT_ROOT), debug=DEBUG, SHOW_PREVIEWS=SHOW_PREVIEWS)
     return {
         "selection": dict(OLLAMA_HOST=OLLAMA_HOST, SELECTION_MODEL_NAME=SELECTION_MODEL_NAME,
                           SELECTION_TEMPERATURE=SELECTION_TEMPERATURE,
                           SAM_MODEL_TYPE=SELECTION_SAM_MODEL_TYPE,
                           SAM_WEIGHTS_DIR=str(SELECTION_SAM_WEIGHTS_DIR),
                           SAM_WEIGHTS_FILENAME=SELECTION_SAM_WEIGHTS_FILENAME,
-                          SAM_WEIGHTS_URL=SELECTION_SAM_WEIGHTS_URL, debug=DEBUG),
-        "deletion": dict(debug=DEBUG, _MIN_INITIAL_COVERAGE=DELETION_MIN_INITIAL_COVERAGE,
+                          SAM_WEIGHTS_URL=SELECTION_SAM_WEIGHTS_URL, debug=DEBUG,
+                          SHOW_PREVIEWS=SHOW_PREVIEWS, DISPLAY_3D_MODELS=DISPLAY_3D_MODELS),
+        "deletion": dict(debug=DEBUG, DISPLAY_3D_MODELS=DISPLAY_3D_MODELS, _MIN_INITIAL_COVERAGE=DELETION_MIN_INITIAL_COVERAGE,
                          _MIN_CLEANUP_COVERAGE=DELETION_MIN_CLEANUP_COVERAGE,
                          _MIN_MASK_VIEWS=1,
                          _MAX_FRAGMENT_SIZE_RATIO=DELETION_MAX_FRAGMENT_SIZE_RATIO,
                          _MAX_MEDIAN_DISTANCE_RATIO=DELETION_MAX_MEDIAN_DISTANCE_RATIO),
-        "generation": dict(COMFY_URL=COMFY_URL,
+        "generation": dict(COMFY_URL=COMFY_URL, SHOW_PREVIEWS=DEBUG and SHOW_PREVIEWS,
                            WORKFLOW_IMAGE_PATH=Path(GENERATION_IMAGE_WORKFLOW_PATH),
                            WORKFLOW_OBJECT_PATH=Path(GENERATION_OBJECT_WORKFLOW_PATH),
                            COMPLETION_TIMEOUT=GENERATION_TIMEOUT_SECONDS,
@@ -243,10 +247,12 @@ class PlanStep(TypedDict):
     target: str  # object part to remove or add
     instruction: str  # what to do, including placement when inserting
     directions: List[str]  # INSERT: object-relative directions; DELETE: []
+    replaces: NotRequired[str]  # Deleted part name for a replacement INSERT
 
 class AgentState(TypedDict):
     initial_user_prompt: str
     model_uid: str
+    original_mesh_path: str
     current_mesh_path: str
     new_mesh_path: str
     rendered_views_pathes: List[str]
@@ -273,6 +279,9 @@ class AgentState(TypedDict):
     generation_preview_paths: List[str]
     insertion_preview_paths: List[str]
     insertion_candidate_metadata: Optional[dict]
+    insertion_verdict: Optional[dict]
+    insertion_feedback: Optional[str]
+    replacement_context: Optional[dict]
     inserted_components: List[dict]
     front_view: Optional[int]  # 1-based index among insertion base views
     reason_for_plan_remake: Optional[str]
@@ -286,7 +295,7 @@ def make_initial_state(mesh_path: str, user_prompt: str) -> AgentState:
         raise ValueError("User prompt must not be empty")
     return AgentState(
         initial_user_prompt=user_prompt.strip(), model_uid=path.stem,
-        current_mesh_path=str(path), new_mesh_path="",
+        original_mesh_path=str(path), current_mesh_path=str(path), new_mesh_path="",
         rendered_views_pathes=[], rendered_info=[], plan=[], current_step=None,
         valid_masks=[], selection_preview_paths=[], deletion_preview_paths=[],
         deletion_cleanup_context=None, deletion_cleanup_boxes=[],
@@ -297,7 +306,8 @@ def make_initial_state(mesh_path: str, user_prompt: str) -> AgentState:
         generated_object_pathes=[], generated_object_labels={},
         current_generated_object_path=None, generation_candidate_path=None,
         generation_preview_paths=[], insertion_preview_paths=[],
-        insertion_candidate_metadata=None, inserted_components=[],
+        insertion_candidate_metadata=None, insertion_verdict=None, insertion_feedback=None,
+        replacement_context=None, inserted_components=[],
         front_view=None,
         reason_for_plan_remake=None,
     )
@@ -330,7 +340,7 @@ def find_mirror_reference(components: list[dict], step: PlanStep) -> dict | None
     return None
 
 PLAN_SYSTEM_PROMPT = """You plan edits to a 3D mesh using rendered views and the user's request.
-Return only a JSON object with a 'steps' array. Every step must have exactly:
+Return only a JSON object with a 'steps' array. Every step must include:
 - action: DELETE or INSERT (uppercase)
 - target: ONLY the standalone part name, e.g. 'wheel'; never include the base object or placement
 - instruction: a concrete description of what to remove, or what and where to insert
@@ -341,7 +351,8 @@ If the user asks to add something, create INSERT steps even when those parts are
 For multiple requested parts, create one INSERT step per part, preserving placement.
 For example, 'add two wheels to the left and right sides of a duck' requires
 two INSERT wheel steps with ['left', 'down'] and ['right', 'down'] directions.
-When replacing a part, delete the old part before inserting its replacement.
+For a replacement, put the INSERT immediately after the DELETE of the old part.
+For a replacement INSERT only, add the field replaces with the exact DELETE target.
 Return an empty steps array only when the user explicitly requests no changes."""
 
 def create_plan_node(state: AgentState) -> dict:
@@ -401,16 +412,20 @@ def create_plan_node(state: AgentState) -> dict:
                 print("Planner returned empty steps; using explicit two-wheel request")
         else:
             raise ValueError(f"Planner returned no steps for edit request: {state['initial_user_prompt']}")
+    required_fields = {"action", "target", "instruction", "directions"}
     for step in steps:
         if isinstance(step, dict) and step.get("action") == "DELETE":
             step.setdefault("directions", [])
         if isinstance(step, dict) and step.get("action") == "MIRROR_INSERT":
             step["action"] = "INSERT"  # Accept an old planner response without exposing tool routing in the plan.
-        if (not isinstance(step, dict) or set(step) != {"action", "target", "instruction", "directions"}
+        if (not isinstance(step, dict) or set(step) - {"replaces"} != required_fields
                 or step["action"] not in ("DELETE", "INSERT")
                 or any(not isinstance(step[key], str) or not step[key].strip()
                        for key in ("target", "instruction"))):
             raise ValueError(f"Invalid plan step: {step!r}")
+        if "replaces" in step and (step["action"] != "INSERT"
+                or not isinstance(step["replaces"], str) or not step["replaces"].strip()):
+            raise ValueError(f"Invalid replacement target: {step!r}")
         directions = step["directions"]
         if (not isinstance(directions, list)
                 or any(not isinstance(item, str) or item not in ALLOWED_INSERTION_DIRECTIONS
@@ -434,26 +449,36 @@ def deletion_limit_reset_for_plan_node(state: AgentState) -> dict:
     return {"deletion_tool_limit": 0, "selection_tool_limit": 0,
             "reason_for_plan_remake": "Deletion failed after the maximum number of attempts"}
 
-def show_selection_masks(state: AgentState, masks) -> None:
-    for index, (mask, eye) in enumerate(masks, start=1):
-        matching_views = [path for view_eye, path in state["rendered_info"]
-                          if np.allclose(view_eye, eye)]
-        if not matching_views:
-            print(f"No rendered view matches mask {index}")
-            continue
-        with PILImage.open(matching_views[0]) as source:
-            original = source.convert("RGBA")
-        mask_array = np.asarray(mask)
-        if mask_array.ndim == 3:
-            mask_array = mask_array[..., 0]
-        selected = mask_array > (0 if mask_array.max() <= 1 else 128)
-        mask_image = PILImage.fromarray((selected * 255).astype(np.uint8))
-        if mask_image.size != original.size:
-            mask_image = mask_image.resize(original.size, PILImage.Resampling.NEAREST)
-        tint = PILImage.new("RGBA", original.size, (255, 0, 0, 0))
-        tint.putalpha(mask_image.point(lambda value: 120 if value else 0))
-        print(f"Selection mask {index}: {matching_views[0]}")
-        display(PILImage.alpha_composite(original, tint))
+def _show_preview_grid(label, paths):
+    """Show every saved view in one thumbnail grid."""
+    if not DEBUG or not SHOW_PREVIEWS or not paths:
+        return
+    tile = 200
+    columns = min(4, len(paths))
+    rows = (len(paths) + columns - 1) // columns
+    with PILImage.new("RGB", (columns * tile, rows * tile), "white") as grid:
+        for index, path in enumerate(paths):
+            with PILImage.open(path) as source, source.convert("RGB") as image:
+                image.thumbnail((tile, tile), PILImage.Resampling.LANCZOS)
+                x = index % columns * tile + (tile - image.width) // 2
+                y = index // columns * tile + (tile - image.height) // 2
+                grid.paste(image, (x, y))
+        print(label)
+        display(grid)
+
+
+def _show_mesh_preview(label, mesh, views):
+    if DEBUG and DISPLAY_3D_MODELS:
+        print(label)
+        try:
+            if isinstance(mesh, (str, Path)):
+                mesh = trimesh.load(mesh, force="scene")
+            display(mesh.show())
+            return
+        except Exception as exc:
+            print(f"3D preview unavailable: {exc}")
+    _show_preview_grid(label, views)
+
 
 def selection_tool_node(state: AgentState) -> dict:
     step = state["plan"][0]
@@ -467,7 +492,6 @@ def selection_tool_node(state: AgentState) -> dict:
     if DEBUG:
         print(f"Selection tool prompt: {feature}")
         masks = invoke_configured_tool("selection", tool_input)
-        show_selection_masks(state, masks)
     else:
         with redirect_stdout(StringIO()):
             masks = invoke_configured_tool("selection", tool_input)
@@ -503,11 +527,8 @@ def selection_verification_node(state: AgentState) -> dict:
     output_dir = AGENT_RUNS_ROOT / f"{state['model_uid']}_selection_{uuid4().hex[:8]}"
     previews = render_n_views(colored_mesh, views=views, output_dir=str(output_dir),
                               is_objaverse_model=False)
-    if DEBUG:
-        for _, path in previews:
-            print(f"Model with selected part: {path}")
-            with PILImage.open(path) as image:
-                display(image.copy())
+    if not DISPLAY_3D_MODELS:
+        _show_preview_grid("Selected region", [path for _, path in previews])
     return {"selection_preview_paths": [str(Path(path).resolve()) for _, path in previews]}
 
 SELECTION_VERIFICATION_PROMPT = """You verify a proposed selection on a 3D mesh.
@@ -576,11 +597,6 @@ def deletion_tool_verification_node(state: AgentState) -> dict:
     if not rendered:
         raise RuntimeError(f"No verification views for {candidate_path}")
     paths = [str(Path(path).resolve()) for _, path in rendered]
-    if DEBUG:
-        for path in paths:
-            print(f"Edited model: {path}")
-            with PILImage.open(path) as image:
-                display(image.copy())
     return {"deletion_preview_paths": paths}
 
 DELETION_VERIFICATION_PROMPT = """Verify a deletion from a 3D object.
@@ -639,8 +655,11 @@ def insertion_limit_exceeded_decision(state: AgentState) -> str:
     return "YES" if state["insert_tool_limit"] >= MAX_INSERTION_ATTEMPTS else "NO"
 
 def insertion_limit_reset_for_plan_node(state: AgentState) -> dict:
-    return {"insert_tool_limit": 0,
-            "reason_for_plan_remake": "Insertion failed after the maximum number of attempts"}
+    reason = "Insertion failed after the maximum number of attempts"
+    if state.get("insertion_feedback"):
+        reason += f": {state['insertion_feedback']}"
+    return {"insert_tool_limit": 0, "insertion_feedback": None, "insertion_verdict": None,
+            "reason_for_plan_remake": reason}
 
 OBJECT_REUSE_PROMPT = """You select a previously generated 3D component for an insertion step.
 Each numbered candidate is shown in several views. Choose a candidate if its shape
@@ -680,11 +699,6 @@ def choose_generated_object_node(state: AgentState) -> dict:
         view_paths = [str(Path(view_path).resolve()) for _, view_path in rendered]
         messages.append({"role": "user", "content": f"Candidate {len(candidates)}:",
                          "images": view_paths})
-        if DEBUG:
-            for view_path in view_paths:
-                print(f"Reusable component {len(candidates)}: {view_path}")
-                with PILImage.open(view_path) as image:
-                    display(image.copy())
     if not candidates:
         return {"current_generated_object_path": None}
     messages.append({"role": "user", "content":
@@ -739,11 +753,7 @@ def generation_tool_verification_node(state: AgentState) -> dict:
     rendered = render_n_views(mesh, n_views=GENERATION_VERIFICATION_VIEWS, output_dir=str(output_dir),
                               is_objaverse_model=False)
     paths = [str(Path(path).resolve()) for _, path in rendered]
-    if DEBUG:
-        for path in paths:
-            print(f"Generated component: {path}")
-            with PILImage.open(path) as image:
-                display(image.copy())
+    _show_mesh_preview("Generated component", candidate, paths)
     return {"generation_preview_paths": paths}
 
 GENERATION_VERIFICATION_PROMPT = """Verify the shape of one standalone 3D component.
@@ -805,6 +815,14 @@ def restart_generation_tool_limit_node(state: AgentState) -> dict:
             "current_generated_object_path": accepted_path,
             "generation_candidate_path": None, "generation_preview_paths": []}
 
+def _replacement_for_step(state: AgentState, step: PlanStep) -> dict | None:
+    context = state.get("replacement_context")
+    if context and (context.get("insertion_step") == step
+                    or step.get("replaces", "").casefold() == context["target"].casefold()):
+        return context
+    return None
+
+
 def insertion_tool_node(state: AgentState) -> dict:
     step = state["plan"][0]
     component_path = state["current_generated_object_path"]
@@ -815,13 +833,18 @@ def insertion_tool_node(state: AgentState) -> dict:
     directions = step["directions"]
     if not directions or any(direction not in ALLOWED_INSERTION_DIRECTIONS for direction in directions):
         raise ValueError(f"Invalid insertion directions: {directions!r}")
+    replacement = _replacement_for_step(state, step)
     tool_input = {"initial_model_path": state["current_mesh_path"],
                   "object_to_add_path": component_path,
                   "directions": directions,
                   "placement_prompt": step["instruction"],
                   "component_name": step["target"],
                   "front_view": state.get("front_view"),
-                  "return_metadata": True}
+                  "return_metadata": True,
+                  "feedback": state.get("insertion_feedback"),
+                  "reference_model_path": state.get("original_mesh_path"),
+                  "removed_part_name": replacement["target"] if replacement else None,
+                  "removed_part_bounds": replacement["bounds"] if replacement else None}
     if DEBUG:
         print(f"Insertion tool input: {tool_input}")
     try:
@@ -876,7 +899,8 @@ def mirrored_insertion_tool_node(state: AgentState) -> dict:
 
 def insertion_tool_verification_node(state: AgentState) -> dict:
     if not state["new_mesh_path"]:
-        return {"insertion_preview_paths": []}
+        return {"insertion_preview_paths": [],
+                "insertion_verdict": {"is_correct": False, "reason": "No insertion mesh was produced"}}
     mesh_path = Path(state["new_mesh_path"]).resolve()
     if not mesh_path.is_file():
         raise FileNotFoundError(f"Inserted mesh not found: {mesh_path}")
@@ -887,34 +911,44 @@ def insertion_tool_verification_node(state: AgentState) -> dict:
     paths = [str(Path(path).resolve()) for _, path in rendered]
     if not paths:
         raise RuntimeError(f"No verification views for {mesh_path}")
-    if DEBUG:
-        for path in paths:
-            print(f"Inserted model: {path}")
-            with PILImage.open(path) as image:
-                display(image.copy())
-    return {"insertion_preview_paths": paths}
+    _show_mesh_preview("Insertion result", mesh_path, paths)
+    return {"insertion_preview_paths": paths, "insertion_verdict": _verify_insertion(state, paths)}
 
 INSERTION_VERIFICATION_PROMPT = """Verify an insertion into a 3D object.
 The images show the edited mesh from different sides. Confirm that the requested
 component was added at the specified location and that the result looks coherent.
+Check placement, orientation, and visible contact separately. For a replacement,
+use the BEFORE reference to compare the location and direction of the removed part.
+Inspect the contact area from the side for gaps and excessive overlap. In the reason,
+identify the specific correction needed if the insertion fails.
 Return only JSON: {\"is_correct\": true or false, \"reason\": \"brief explanation of the decision\"}.
 If uncertain, answer false and explain why."""
 
-def insertion_tool_verification_decision(state: AgentState) -> str:
-    paths = state["insertion_preview_paths"]
-    if not paths:
-        return "NO"
+def _verify_insertion(state: AgentState, paths: list[str]) -> dict:
     step = state["plan"][0]
+    metadata = state.get("insertion_candidate_metadata") or {}
+    reference_views = metadata.get("comparison_before_views", [])
+    result_views = metadata.get("comparison_after_views", [])
+    reference_note = ""
+    if reference_views and result_views:
+        reference_note = (
+            f"\nThe first {len(reference_views)} images are BEFORE. The next {len(result_views)} "
+            "show the result from matching cameras in the same order. Remaining images "
+            "show the result from additional cameras."
+        )
+    replacement = _replacement_for_step(state, step)
+    if replacement:
+        reference_note += f"\nThe part being replaced is: {replacement['target']}."
     response = ollama.Client(host=OLLAMA_HOST).chat(
         model=INSERTION_VERIFICATION_MODEL_NAME,
         messages=[{"role": "system", "content": INSERTION_VERIFICATION_PROMPT},
                   {"role": "user", "content":
                    f"Added component: {step['target']}\nDirections: {', '.join(step['directions'])}\n"
                    f"Instruction: {step['instruction']}"
-                   + ("\nThis component is the exact geometric reflection of the existing "
+                   + reference_note + ("\nThis component is the exact geometric reflection of the existing "
                       "matching component. Check that the result is coherent."
                       if (state.get("insertion_candidate_metadata") or {}).get("mirrored") else ""),
-                   "images": paths}],
+                   "images": [*reference_views, *result_views, *paths]}],
         format="json", options={"temperature": 0.0,
                                 "num_ctx": INSERTION_VERIFICATION_NUM_CTX},
     )
@@ -924,10 +958,16 @@ def insertion_tool_verification_decision(state: AgentState) -> str:
         raise ValueError(f"Invalid insertion verification response: {result!r}")
     if DEBUG:
         print(f"Insertion verification: {result['is_correct']}; reason: {result['reason']}")
-    return "YES" if result["is_correct"] else "NO"
+    return result
+
+
+def insertion_tool_verification_decision(state: AgentState) -> str:
+    return "YES" if state["insertion_verdict"]["is_correct"] else "NO"
+
 
 def insertion_limit_node(state: AgentState) -> dict:
-    return {"insert_tool_limit": state["insert_tool_limit"] + 1}
+    return {"insert_tool_limit": state["insert_tool_limit"] + 1,
+            "insertion_feedback": state["insertion_verdict"]["reason"]}
 
 def apply_insertion_tool_result(state: AgentState) -> dict:
     step = state["plan"][0]
@@ -951,7 +991,10 @@ def apply_insertion_tool_result(state: AgentState) -> dict:
             "insert_tool_limit": 0, "current_generated_object_path": None,
             "inserted_components": [*state.get("inserted_components", []),
                                     state["insertion_candidate_metadata"]],
-            "insertion_candidate_metadata": None,
+            "insertion_candidate_metadata": None, "insertion_verdict": None,
+            "insertion_feedback": None,
+            "replacement_context": (None if _replacement_for_step(state, step)
+                                    else state.get("replacement_context")),
             "insertion_preview_paths": []}
 
 
@@ -959,7 +1002,8 @@ def insertion_route_decision(state: AgentState) -> str:
     """Choose mirror only after an opposite part has actually been accepted."""
     step = state["plan"][0]
     reference = find_mirror_reference(state.get("inserted_components", []), step)
-    return "MIRROR" if reference and reference.get("component_path") else "STANDARD"
+    return ("MIRROR" if reference and reference.get("component_path")
+            and not state.get("insertion_feedback") else "STANDARD")
 
 
 def remember_deletion_area_node(state: AgentState) -> dict:
@@ -968,7 +1012,8 @@ def remember_deletion_area_node(state: AgentState) -> dict:
     _, selected = project_masks_to_3d(mesh.subdivide(), state["valid_masks"])
     if not len(selected.faces):
         raise ValueError("Cannot locate the verified deletion area for cleanup")
-    bounds = np.array(selected.bounds, dtype=float, copy=True)
+    removed_bounds = np.asarray(selected.bounds, dtype=float).tolist()
+    bounds = np.array(removed_bounds, dtype=float)
     margin = max(float(mesh.extents.max()) * DELETION_CLEANUP_REGION_MARGIN, 1e-8)
     bounds += np.array([[-margin] * 3, [margin] * 3])
     eyes = [eye for eye, _ in state["rendered_info"]]
@@ -981,6 +1026,8 @@ def remember_deletion_area_node(state: AgentState) -> dict:
         raise ValueError("No camera views match the selected deletion area")
     step = state["plan"][0]
     return {"deletion_cleanup_context": {"bounds": bounds.tolist(), "step": dict(step),
+                                          "removed_bounds": removed_bounds,
+                                          "before_mesh_path": state["current_mesh_path"],
                                           "target": step["target"],
                                           "instruction": step["instruction"],
                                           "before_mesh_bounds": np.asarray(mesh.bounds).tolist(),
@@ -1051,7 +1098,6 @@ def _remove_cleanup_components(mesh_path, region, *, tiny_only=False, selected_r
     trimesh.Scene(kept).export(path)
     if DEBUG:
         print(f"Removed detached residue components with face counts: {removed}")
-        _show_cleanup_model(trimesh.Scene(kept), "3D mesh after detached residue removal")
     return str(path.resolve())
 
 
@@ -1068,11 +1114,6 @@ def remove_tiny_floating_residue_node(state: AgentState) -> dict:
     if not rendered:
         raise RuntimeError("No views rendered after removing tiny detached fragments")
     views = [(eye, str(Path(image).resolve())) for eye, image in rendered]
-    if DEBUG:
-        for _, image_path in views:
-            print(f"After tiny fragment cleanup: {image_path}")
-            with PILImage.open(image_path) as image:
-                display(image.copy())
     return {"current_mesh_path": path, "rendered_info": views,
             "rendered_views_pathes": [image for _, image in views]}
 
@@ -1112,16 +1153,7 @@ Return only JSON: {"needs_cleanup": boolean, "bbox_2d": [x1,y1,x2,y2] or null,
 "reason": "what specific part remains, or why the area is clear"}."""
 
 
-def _show_cleanup_model(mesh, label):
-    if DEBUG:
-        print(label)
-        try:
-            display(mesh.show())
-        except Exception as exc:
-            print(f"3D preview unavailable: {exc}")
-
-
-def _show_residue_bbox_and_mask(image_path, crop, bbox, mask, output_path):
+def _save_residue_bbox_and_mask(image_path, crop, bbox, mask, output_path):
     """Show the VLM bbox and SAM selection on the exact crop sent to the VLM."""
     with PILImage.open(image_path) as source:
         after = source.convert("RGBA").crop(crop)
@@ -1136,7 +1168,6 @@ def _show_residue_bbox_and_mask(image_path, crop, bbox, mask, output_path):
     ImageDraw.Draw(annotated).rectangle((left, top, right, bottom), outline="red", width=3)
     annotated.save(output_path)
     print(f"Residue selected: {int(crop_mask.sum())} pixels; bbox {bbox}; preview {output_path}")
-    display(annotated)
 
 
 def _cleanup_review_indices(state: AgentState, context: dict) -> list[int]:
@@ -1164,7 +1195,6 @@ def review_deletion_residue_node(state: AgentState) -> dict:
     if not context:
         raise ValueError("Missing deletion cleanup context")
     mesh = trimesh.load(state["current_mesh_path"], force="mesh")
-    _show_cleanup_model(mesh, "Current 3D mesh after deletion")
     bounds = np.asarray(context["bounds"], dtype=float)
     output_dir = AGENT_RUNS_ROOT / f"cleanup_review_{uuid4().hex[:8]}"
     output_dir.mkdir(parents=True, exist_ok=False)
@@ -1213,16 +1243,10 @@ def review_deletion_residue_node(state: AgentState) -> dict:
         result = json.loads(response["message"]["content"])
         if DEBUG:
             print(f"Cleanup view {index + 1}: {result}")
-            with PILImage.open(before_preview) as image:
-                print(f"Before deletion, view {index + 1}: {before_preview}")
-                display(image.copy())
-            if not result.get("needs_cleanup"):
-                with PILImage.open(preview) as image:
-                    print(f"After deletion, clear view {index + 1}: {preview}")
-                    display(image.copy())
         if not isinstance(result, dict) or type(result.get("needs_cleanup")) is not bool:
             raise ValueError(f"Invalid residue review: {result!r}")
         if not result["needs_cleanup"]:
+            _show_preview_grid(f"Cleanup view {index + 1}: no residue detected", [preview])
             continue
         box = result.get("bbox_2d")
         if (not isinstance(box, list) or len(box) != 4
@@ -1259,10 +1283,13 @@ def review_deletion_residue_node(state: AgentState) -> dict:
         masks.append((restricted, eye))
         if DEBUG:
             print(f"After deletion, view {index + 1}: VLM bbox (red), SAM mask (green)")
-            _show_residue_bbox_and_mask(
-                path, crop, (x1, y1, x2, y2), restricted,
-                output_dir / f"selected_{index:03d}.png",
+            selected_preview = output_dir / f"selected_{index:03d}.png"
+            _save_residue_bbox_and_mask(
+                path, crop, (x1, y1, x2, y2), restricted, selected_preview,
             )
+            if SHOW_PREVIEWS:
+                with PILImage.open(selected_preview) as image:
+                    display(image.copy())
     if not inspected:
         raise RuntimeError("No valid views of the original deletion area for residue review")
     return {"deletion_cleanup_boxes": candidates, "valid_masks": masks,
@@ -1293,11 +1320,8 @@ def _render_voted_residue_preview(state: AgentState, colored_mesh, masks) -> lis
     output_dir = AGENT_RUNS_ROOT / f"residue_votes_{uuid4().hex[:8]}"
     rendered = render_n_views(colored_mesh, views=views, output_dir=str(output_dir),
                               is_objaverse_model=False)
-    if DEBUG:
-        for _, path in rendered:
-            print(f"Voted residue selection: {path}")
-            with PILImage.open(path) as image:
-                display(image.copy())
+    _show_mesh_preview("Residue supported by multiple views", colored_mesh,
+                       [path for _, path in rendered])
     return [str(Path(path).resolve()) for _, path in rendered]
 
 
@@ -1336,7 +1360,6 @@ def vote_deletion_residue_node(state: AgentState) -> dict:
         return rejected
     if DEBUG:
         print(f"Voted detached residue components (faces): {supported_parts}")
-    _show_cleanup_model(selected, "Residual fragments agreed by multiple views in 3D")
     previews = _render_voted_residue_preview(state, colored, masks)
     return {"selection_preview_paths": previews,
             "deletion_cleanup_selected_bounds": np.asarray(selected.bounds).tolist(),
@@ -1366,8 +1389,6 @@ def remove_deletion_residue_node(state: AgentState) -> dict:
     candidate_dir.mkdir(parents=True, exist_ok=False)
     candidate = candidate_dir / "edited_mesh.glb"
     shutil.copy2(path, candidate)
-    if DEBUG:
-        _show_cleanup_model(trimesh.load(str(candidate), force="scene"), "Candidate 3D mesh after residue removal")
     return {"new_mesh_path": str(candidate.resolve()),
             "deletion_preview_paths": deletion_tool_verification_node({**state, "new_mesh_path": str(candidate)})["deletion_preview_paths"]}
 
@@ -1399,18 +1420,12 @@ def verify_deletion_residue_result(state: AgentState) -> str:
 def apply_deletion_residue_node(state: AgentState) -> dict:
     path = Path(state["new_mesh_path"]).resolve()
     mesh = trimesh.load(str(path), force="scene")
-    _show_cleanup_model(mesh, "Accepted 3D mesh after residue removal")
     rendered = render_n_views(mesh, n_views=PREPROCESS_VIEWS,
                               output_dir=str(path.parent / f"cleanup_views_{uuid4().hex[:8]}"),
                               is_objaverse_model=False)
     if not rendered:
         raise RuntimeError("No views rendered after residual deletion")
     views = [(eye, str(Path(image).resolve())) for eye, image in rendered]
-    if DEBUG:
-        for _, image_path in views:
-            print(f"Updated mesh view: {image_path}")
-            with PILImage.open(image_path) as image:
-                display(image.copy())
     return {"current_mesh_path": str(path), "new_mesh_path": "",
             "rendered_info": views, "rendered_views_pathes": [image for _, image in views],
             "deletion_cleanup_attempts": state["deletion_cleanup_attempts"] + 1,
@@ -1431,8 +1446,24 @@ def finish_deletion_cleanup_node(state: AgentState) -> dict:
     step = state["deletion_cleanup_context"]["step"]
     if not state["plan"] or state["plan"][0] != step:
         raise ValueError("The pending deletion step changed during residue cleanup")
+    _show_mesh_preview("Deletion result", state["current_mesh_path"], state["rendered_views_pathes"])
     remaining = state["plan"][1:]
-    return {"deletion_cleanup_context": None, "deletion_cleanup_boxes": [],
+    context = state["deletion_cleanup_context"]
+    replacement = next((candidate for candidate in remaining
+                        if candidate["action"] == "INSERT"
+                        and candidate.get("replaces", "").casefold() == step["target"].casefold()), None)
+    if replacement is None and remaining and remaining[0]["action"] == "INSERT":
+        instruction = remaining[0]["instruction"].casefold()
+        if step["target"].casefold() in instruction and ("place of" in instruction or "replac" in instruction):
+            replacement = remaining[0]
+    replacement_context = state.get("replacement_context")
+    if replacement:
+        removed_bounds = measure_removed_region(
+            context["before_mesh_path"], state["current_mesh_path"], context["removed_bounds"]
+        )
+        replacement_context = {"target": context["target"], "bounds": removed_bounds,
+                               "insertion_step": replacement}
+    return {"deletion_cleanup_context": None, "replacement_context": replacement_context, "deletion_cleanup_boxes": [],
             "deletion_cleanup_selected_bounds": None, "deletion_cleanup_selected_vertices": None,
             "deletion_cleanup_attempts": 0, "plan": remaining,
             "current_step": remaining[0] if remaining else None}

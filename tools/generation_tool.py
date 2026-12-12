@@ -9,6 +9,7 @@ import random
 
 from prompts import OBJECT_PART_GENERATION_PROMPT, PROMPT_ENHANCEMENT_SYSTEM_PROMPT
 
+SHOW_PREVIEWS = True
 COMFY_URL = "http://192.168.178.23:8188"
 COMPLETION_TIMEOUT = 1000
 COMPLETION_POLL_INTERVAL = 1.0
@@ -141,7 +142,8 @@ def _generate_image_from_text(prompt):
     history_item = _wait_for_completion(prompt_id)
     image_info = _extract_image_info(history_item, save_node_id="9")
     image_path = _download_file(image_info, output_path="../generated_images/prompt.png")
-    display(Image(filename=str(image_path)))
+    if SHOW_PREVIEWS:
+        display(Image(filename=str(image_path)))
     return image_path
 
 def _upload_image(image_path):

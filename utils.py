@@ -84,7 +84,7 @@ def _convert_trimesh_to_o3d(tmesh, is_objaverse_model = True):
     return o3d_mesh
 
 
-def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=1008, height=1008, views=None, frame_scale=1.2, is_objaverse_model=True):
+def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=1008, height=1008, views=None, frame_scale=1.2, is_objaverse_model=True, camera_frame=None):
     """
     Generates N images evenly distributed on a sphere around the mesh.
     Returns a list of tuples formatted as [(eye_pos, file_path), ...].
@@ -96,7 +96,8 @@ def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=100
         - width, height: resolution of output images
         - views: dict of viewpoints formatted as {"name": (eye_np_array, up_np_array)}.
                  If None, n_views camera positions will be calculated using Fibonacci Sphere algorithm.
-        - frame_scale: How far the camera is from object
+        - frame_scale: Orthographic framing multiplier.
+        - camera_frame: Optional (target_center, extent) shared by paired renders.
     """
     os.makedirs(output_dir, exist_ok=True)
 
@@ -123,6 +124,8 @@ def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=100
     bbox = mesh.get_axis_aligned_bounding_box()
     center = bbox.get_center()
     extent = bbox.get_max_extent()
+    if camera_frame is not None:
+        center, extent = camera_frame
     dist = extent * 2.2  # Camera offset distance
 
     # Generate N evenly spaced camera views using Fibonacci Sphere algorithm
@@ -187,6 +190,31 @@ def render_n_views(mesh_input, n_views=6, output_dir="rendered_views", width=100
     del renderer  # Free resources
 
     return rendered_results
+
+
+def measure_removed_region(before_path, after_path, selection_bounds):
+    """Estimate world-space bounds of the surface that disappeared inside the selection."""
+    before = trimesh.load(str(before_path), force="mesh")
+    after = trimesh.load(str(after_path), force="mesh")
+    bounds = np.asarray(selection_bounds, dtype=float)
+    points, _ = trimesh.sample.sample_surface(before, 20000, seed=0)
+    points = points[np.all((points >= bounds[0]) & (points <= bounds[1]), axis=1)]
+    if not len(points):
+        return bounds.tolist()
+
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(
+        o3d.core.Tensor(np.asarray(after.vertices, dtype=np.float32)),
+        o3d.core.Tensor(np.asarray(after.faces, dtype=np.uint32)),
+    )
+    distances = scene.compute_distance(o3d.core.Tensor(points.astype(np.float32))).numpy()
+    # Ignore shallow resurfacing from hole filling or smoothing when a larger
+    # geometric change is present in the same selection.
+    threshold = max(before.extents.max() * 0.01, float(np.quantile(distances, 0.98)) * 0.20)
+    removed = points[distances > threshold]
+    if len(removed) < 20:
+        return bounds.tolist()
+    return np.quantile(removed, [0.01, 0.99], axis=0).tolist()
 
 
 def show_rendered_grid(input_dir="rendered_views", n_views=None, cols=4):
