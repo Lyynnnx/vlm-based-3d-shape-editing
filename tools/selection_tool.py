@@ -26,13 +26,15 @@ SHOW_PREVIEWS = True
 DISPLAY_3D_MODELS = False
 
 @tool
-def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, rendered_info):
+def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, rendered_info,
+                   feedback: str | None = None):
     """
     Detect the feature and get a 3d mask of selected feature
     :param input_model_uid: uid of the model. Used as a name for the model
     :param input_model_mesh_path: mesh path of the input model
     :param feature_to_detect: feature that should be detected on the input model
     :param rendered_info: Multi-view tuple of (eye_pos and view_path)
+    :param feedback: Optional correction from the verifier for the same target.
     :return: set of valid 2d binary masks
     """
     valid_masks_set = []  # Stores tuples (mask, eye_pos)
@@ -48,7 +50,8 @@ def selection_tool(input_model_uid, input_model_mesh_path, feature_to_detect, re
         try:
             json_output = _generate_bounding_box_for_image(
                 OLLAMA_HOST, view_path_str, feature_to_detect,
-                temperature=SELECTION_TEMPERATURE, model_name=SELECTION_MODEL_NAME
+                temperature=SELECTION_TEMPERATURE, model_name=SELECTION_MODEL_NAME,
+                feedback=feedback,
             )
             if debug:
                 print(f"Selection VLM response for {view_path_str}: {json_output}")
@@ -105,6 +108,7 @@ def _generate_bounding_box_for_image(
     user_prompt,
     model_name="qwen3-vl:8b",
     temperature=0.1,
+    feedback: str | None = None,
 ):
     """Locate a part and return JSON with a pixel-space bounding box.
 
@@ -129,10 +133,19 @@ def _generate_bounding_box_for_image(
             f"Coordinates must be absolute pixel integers for a {width}x{height} image,",
         )
 
+    content = str(user_prompt)
+    if feedback:
+        content = (
+            f"Target part: {user_prompt}\n"
+            f"Verifier feedback on the previous selection: {feedback}\n"
+            "Correct the selection for this view. Make the box tight around the entire visible "
+            "target, include any missed portion, and exclude the unrelated areas named in the "
+            "feedback where possible. If the target is not visible in this view, return is_found=false."
+        )
     client = ollama.Client(host=ollama_host)
     messages = [
         {"role": "system", "content": system_prompt},
-        {"role": "user", "content": str(user_prompt), "images": [str(image_path)]},
+        {"role": "user", "content": content, "images": [str(image_path)]},
     ]
 
     # Retrying a truncated generation is different from a legitimate 'not found'.

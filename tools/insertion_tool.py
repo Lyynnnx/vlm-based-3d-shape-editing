@@ -28,7 +28,10 @@ from langchain_core.tools import tool
 from matplotlib import pyplot as plt
 from sklearn.cluster import DBSCAN
 
-from utils import _remove_platform_only, render_n_views
+from tools.inference_timing import timed_chat, timed_render
+from tools.llama_server_client import llama_server_chat
+from tools.render_profiles import camera_profile, render_survey_views as render_n_views
+from utils import _remove_platform_only
 
 # Standalone defaults; the agent can override these for one tool call.
 OLLAMA_HOST = "192.168.178.23"
@@ -59,8 +62,8 @@ FITTING_FRAME_SCALE = FRAME_SCALE
 N_SCALE_CANDIDATES = 3
 N_SCALE_ITERATIONS = 3
 INITIAL_SCALE_RADIUS = 0.4
-N_ROTATION_ITERATIONS = 3
-INITIAL_ANGLE_STEP = 45
+N_ROTATION_ITERATIONS = 3  # independent random batches
+INITIAL_ANGLE_STEP = 15
 N_TRANSLATION_ITERATIONS = 3
 INITIAL_TRANSLATION_RATIO = 0.1
 OUTPUT_ROOT = Path(os.getenv("INSERTION_OUTPUT_DIR", "insertion_runs"))
@@ -79,11 +82,303 @@ BBOX_TEMPERATURE = 0.1
 TRANSFORM_NUM_CTX = 16384
 TRANSFORM_NUM_PREDICT = 512
 TRANSFORM_TEMPERATURE = 0.1
+VERIFICATION_MODEL = None  # Standalone calls use the fitting model by default.
+VERIFICATION_NUM_CTX = 32768
+VERIFICATION_KEEP_ALIVE = None
+VERIFICATION_TIMEOUT = 240
+DECISION_SERVER_URL = None
+DECISION_SERVER_MODEL = "qwen4-q3-shield"
+DECISION_SERVER_TIMEOUT = 240
+DECISION_SERVER_ANCHOR_TIMEOUT = 480
+STAGE_ATTEMPTS = 2
+INSERTION_STAGES = ("anchor", "voxel", "scale", "rotation", "translation")
 _FRONT_VIEW_CACHE = {}
 
-def get_cached_front_view(mesh_path: str) -> int | None:
+
+def _decision_chat(ollama_host, *, label, **request):
+    if DECISION_SERVER_URL:
+        timeout = DECISION_SERVER_ANCHOR_TIMEOUT if label == "Anchor" else DECISION_SERVER_TIMEOUT
+        return llama_server_chat(
+            DECISION_SERVER_URL, DECISION_SERVER_MODEL, timeout,
+            label=label, debug=debug, messages=request["messages"], options=request["options"],
+        )
+    return timed_chat(ollama.Client(host=ollama_host), label=label, debug=debug, **request)
+
+
+class InsertionStageError(ValueError):
+    """A stage exhausted its retries while earlier checkpoints remain usable."""
+
+    def __init__(self, stage, reason, checkpoint):
+        super().__init__(reason)
+        self.stage = stage
+        self.checkpoint = str(Path(checkpoint).resolve())
+
+    def verdict(self, pending=None):
+        downstream = INSERTION_STAGES[INSERTION_STAGES.index(self.stage) + 1:]
+        feedback = {stage: pending[stage] for stage in downstream if pending and pending.get(stage)}
+        return {"is_correct": False, "reason": str(self), "feedback": {self.stage: str(self), **feedback}}
+
+
+def _stage_request(request, stage, feedback):
+    if not feedback:
+        return request
+    return f"{request}\nVerifier correction for {stage} only: {feedback}"
+
+
+def _anchor_lateral_half(point, center, left_axis, extent):
+    lateral = float(np.dot(np.asarray(point) - center, left_axis))
+    if abs(lateral) <= 0.02 * extent:
+        return None
+    return "left" if lateral > 0 else "right"
+
+
+def _anchor_side_verdict(half, directions):
+    requested = {"left", "right"}.intersection(directions)
+    if half is None or len(requested) != 1 or half in requested:
+        return None
+    target = next(iter(requested))
+    return {"is_correct": False, "reason": (
+        f"The marker is on the object's {half} half. Move it across the midline to the requested "
+        f"attachment region on the object's {target} side."
+    )}
+
+
+def _anchor_verification_request(request, half):
+    if half is None:
+        return request
+    return (f"{request}\nIn the object's coordinate frame, the marker lies on the object's "
+            f"{half} half. This indicates sidedness only. Use the images to judge the surface "
+            "region: a point on that half can still be on the front, back, or underside.")
+
+
+def _write_stage_json(path, value):
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(value, default=lambda item: item.tolist(), indent=2), encoding="utf-8")
+    pending.replace(path)
+
+
+def _invalidate_insertion_stages(run_dir, stage):
+    if stage in ("anchor", "voxel"):
+        (run_dir / "scale_bounds.json").unlink(missing_ok=True)
+    for name in INSERTION_STAGES[INSERTION_STAGES.index(stage):]:
+        (run_dir / f"accepted_{name}.json").unlink(missing_ok=True)
+
+
+def _run_checked_stage(stage, run_dir, request, feedback, propose, verify):
+    checkpoint = run_dir / f"accepted_{stage}.json"
+    if checkpoint.is_file():
+        _debug_print(f"Insertion {stage}: using accepted checkpoint")
+        return json.loads(checkpoint.read_text(encoding="utf-8"))
+    reason = feedback or ""
+    previous = None
+    bounds_path = run_dir / "scale_bounds.json"
+    scale_bounds = {}
+    if stage == "scale" and bounds_path.is_file():
+        scale_bounds = json.loads(bounds_path.read_text(encoding="utf-8"))
+        reason = scale_bounds["reason"]
+    attempt_root = run_dir / stage
+    attempt_root.mkdir(exist_ok=True)
+    first_attempt = len(list(attempt_root.glob("attempt_*"))) + 1
+    for attempt in range(first_attempt, first_attempt + STAGE_ATTEMPTS):
+        out = attempt_root / f"attempt_{attempt:02d}"
+        out.mkdir()
+        stage_request = _stage_request(request, stage, reason)
+        try:
+            if scale_bounds:
+                candidate = propose(stage_request, out, previous, scale_bounds=scale_bounds)
+            else:
+                candidate = propose(stage_request, out, previous)
+        except InsertionStageError as exc:
+            if exc.stage != stage:
+                raise
+            verdict = {"is_correct": False, "reason": str(exc)}
+        else:
+            verdict = verify(candidate, stage_request)
+            if verdict["is_correct"]:
+                _write_stage_json(checkpoint, candidate)
+            elif stage == "anchor":
+                _write_stage_json(out / "rejected_point.json", candidate["point"])
+            elif stage == "scale" and verdict.get("size_feedback") in ("too_small", "too_large"):
+                scale_bounds = _update_scale_bounds(scale_bounds, candidate["scale"], verdict)
+                _write_stage_json(bounds_path, scale_bounds)
+                _debug_print("Scale bounds:", scale_bounds)
+            previous = candidate
+        _write_stage_json(out / "verdict.json", verdict)
+        _debug_print(f"Insertion {stage} verification (attempt {attempt}): {verdict}")
+        if verdict["is_correct"]:
+            return candidate
+        restart_anchor = stage == "voxel" and verdict.get("retry_stage") == "anchor"
+        target = verdict.get("target_region") if stage == "anchor" or restart_anchor else None
+        reason = verdict["reason"]
+        if isinstance(target, str) and target.strip():
+            reason = f"Target attachment region: {target.strip()}"
+        if restart_anchor:
+            saved_anchor = run_dir / "accepted_anchor.json"
+            anchor = json.loads(saved_anchor.read_text(encoding="utf-8"))
+            _write_stage_json(out / "rejected_anchor.json", anchor["point"])
+            _invalidate_insertion_stages(run_dir, "anchor")
+            _debug_print(f"Insertion voxel: returning to anchor search. {reason}")
+            raise InsertionStageError("anchor", reason, run_dir)
+    raise InsertionStageError(stage, reason, run_dir)
+
+
+STAGE_CRITERIA = {
+    "anchor": ("The red marker is an approximate surface contact point for a component that will be "
+               "inserted later. Judge the intended region and side from the request and compare the "
+               "marked views together. Accept any plausible starting point in the requested region or "
+               "near its boundary if a small local adjustment could seat the component there. For a "
+               "broad side request, nearby landmarks are guides, not exact targets. When a particular "
+               "part is explicitly requested, a point at its edge or immediately next to it can pass "
+               "if attachment to that part is plausible. Accept when the views are ambiguous but the "
+               "region is plausible. Reject only a clearly wrong side, surface, or region that would "
+               "require a substantial relocation. When rejecting, identify the marker's current region "
+               "and give a concrete target region relative to a visible landmark, such as 'on the lower "
+               "flank just below the front edge of the wing'. Use landmarks appropriate to the object. "
+               "A side name alone is not a target region. Avoid directions relative to the image. "
+               "Leave precise contact, size, and orientation to later stages."),
+    "voxel": ("The red marker is the approved contact point. The cyan points show a coarse 3D starting "
+              "volume for fitting the component. Accept a plausible volume near the anchor on the intended "
+              "side, with enough room for the component. Reject only a clear gross error: the volume misses "
+              "the anchor region, lies predominantly on the wrong side, or is plainly too small or too large "
+              "to initialize fitting. Scale, rotation and translation will refine the result. Allow some "
+              "spillover and apparent overlap with nearby geometry in individual views. Projection overlap "
+              "alone is insufficient evidence of misplaced volume. Use multiple views to confirm a gross "
+              "error and accept plausible placements when the views are ambiguous. Check the red marker "
+              "independently of the cyan volume. A marker on the requested lateral half can still sit "
+              "on the front or underside instead of the requested surface."),
+    "scale": ("Accept plausible component proportions relative to the base and the request. Reject a "
+              "clear size mismatch. Ignore orientation, position, gaps and overlap."),
+    "rotation": ("Accept a plausible orientation that satisfies the requested direction. Reject a "
+                 "clear facing or tilt error. Ignore size, position, gaps and overlap."),
+    "translation": ("Judge whether the component sits in the requested region with scale and rotation "
+                    "fixed. Accept a plausible placement with a small visible gap, a small contact patch, "
+                    "or shallow overlap. Exact surface contact is optional unless the user expressly "
+                    "requires it. If contact is ambiguous but the part is close to the intended region, "
+                    "accept. Reject for separation only if a substantial gap is visible in multiple "
+                    "views and makes the component look clearly displaced from the intended region. "
+                    "Also reject deep burial or clear misplacement. On rejection explain which way to "
+                    "move the component."),
+}
+
+
+def _update_scale_bounds(bounds, scale, verdict):
+    lower, upper = bounds.get("lower"), bounds.get("upper")
+    if verdict["size_feedback"] == "too_small":
+        lower = scale if lower is None else max(lower, scale)
+    else:
+        upper = scale if upper is None else min(upper, scale)
+    if lower is not None and upper is not None and lower >= upper:
+        _debug_print("Conflicting scale feedback. Keeping the newest limit.")
+        lower, upper = (scale, None) if verdict["size_feedback"] == "too_small" else (None, scale)
+    return {"lower": lower, "upper": upper, "reason": verdict["reason"]}
+
+
+def _verify_insertion_stage(stage, request, images, image_roles):
+    properties = {"is_correct": {"type": "boolean"}, "reason": {"type": "string"}}
+    extra_instruction = ""
+    if stage == "anchor":
+        properties["target_region"] = {"type": "string"}
+        extra_instruction = (" On rejection, return target_region as a short, positive description of "
+                             "where to place the new point, tied to a visible landmark. Put the "
+                             "explanation of the mistake in reason. On acceptance return an empty target_region.")
+    elif stage == "voxel":
+        properties["retry_stage"] = {"type": "string", "enum": ["none", "voxel", "anchor"]}
+        properties["target_region"] = {"type": "string"}
+        extra_instruction = (" On acceptance use retry_stage=none. If the red point itself is clearly "
+                             "on the wrong surface and must move before a box can work, return "
+                             "retry_stage=anchor and name the desired contact region relative to a "
+                             "visible landmark in target_region. If the point is usable or its location "
+                             "is ambiguous and only the volume is wrong, use retry_stage=voxel. Leave "
+                             "target_region empty for none or voxel.")
+    elif stage == "scale":
+        properties["size_feedback"] = {"type": "string",
+                                       "enum": ["too_small", "too_large", "unclear"]}
+        extra_instruction = (" Also return size_feedback as too_small or too_large only when you "
+                             "reject for that clear size mismatch. Otherwise return unclear.")
+    response = timed_chat(
+        ollama.Client(host=OLLAMA_HOST, timeout=VERIFICATION_TIMEOUT),
+        label=f"{stage} verification", debug=debug,
+        model=VERIFICATION_MODEL or FITTING_MODEL,
+        messages=[
+            {"role": "system", "content": (
+                f"Verify one stage of a 3D insertion. {STAGE_CRITERIA[stage]} "
+                "Accept plausible fits with minor imperfections. Reject only a clear, material problem "
+                "within this stage. On rejection give one concrete "
+                "correction for this stage. Return JSON with is_correct (boolean) and reason (string)."
+                + extra_instruction
+            )},
+            {"role": "user", "content": f"{request}\nImages in order: {image_roles}", "images": images},
+        ],
+        format={"type": "object", "properties": properties, "required": list(properties)},
+        think=False, options={"temperature": 0.0, "num_ctx": VERIFICATION_NUM_CTX,
+                              "num_predict": TRANSFORM_NUM_PREDICT},
+        **({"keep_alive": VERIFICATION_KEEP_ALIVE} if VERIFICATION_KEEP_ALIVE is not None else {}),
+    )
+    verdict = json.loads(response["message"]["content"])
+    if not isinstance(verdict, dict) or type(verdict.get("is_correct")) is not bool \
+            or not isinstance(verdict.get("reason"), str) \
+            or not verdict["reason"].strip():
+        raise ValueError(f"Invalid {stage} verification response: {verdict!r}")
+    return verdict
+
+
+def _verify_fitting_candidate(stage, request, candidate, before_views, scale_context=None):
+    if stage == "scale":
+        base, component, front, anchor, output_dir = scale_context
+        part = _transform_object_mesh(component, candidate["scale"], np.asarray(candidate["rotation"]),
+                                      np.asarray(candidate["translation"]))
+        lower = np.minimum(base.bounds[0], part.bounds[0])
+        upper = np.maximum(base.bounds[1], part.bounds[1])
+        center = (lower + upper) / 2
+        extent = float(np.linalg.norm(upper - lower))
+        up = np.array([0., 1., 0.])
+        side = np.cross(up, front)
+        if np.dot(anchor - base.bounds.mean(axis=0), side) < 0:
+            side = -side
+        views = [{"eye_pos": center + extent * (front_weight * front + side_weight * side + 0.2 * up),
+                  "up": up, "camera_frame": (center, extent)}
+                 for front_weight, side_weight in ((1.0, 0.45), (0.45, 1.0))]
+        images = _render_scene_views_with_object(base, part, views, output_dir,
+                                                 image_size=FITTING_IMAGE_SIZE, frame_scale=1.05)
+        return _verify_insertion_stage(stage, request, images,
+                                      "two full-scene views of the same candidate")
+    labels = ", ".join(f"view {index + 1}" for index, _ in before_views)
+    references = [path for _, path in before_views]
+    roles = "candidate collage"
+    if references:
+        roles += f", then original-mesh reference images matching {labels}"
+    return _verify_insertion_stage(stage, request, [candidate["collage_path"], *references], roles)
+
+
+def _search_fitting_stage(stage, search_options, candidate, request, out, *, anchor_normal,
+                          object_front, extent, scale_bounds=None):
+    args = dict(
+        **search_options, base_rotation=np.asarray(candidate["rotation"]),
+        base_translation=np.asarray(candidate["translation"]), user_prompt=request, output_root=str(out),
+    )
+    if stage == "scale":
+        history = _run_scale_search(
+            **args, init_scale=candidate["scale"], n_iterations=1 if scale_bounds else N_SCALE_ITERATIONS,
+            n_candidates=N_SCALE_CANDIDATES, initial_radius=INITIAL_SCALE_RADIUS,
+            scale_bounds=scale_bounds,
+        )
+    elif stage == "rotation":
+        history = _run_rotation_search(
+            **args, best_scale=candidate["scale"], n_iterations=N_ROTATION_ITERATIONS,
+            initial_angle_step=INITIAL_ANGLE_STEP,
+        )
+    else:
+        history = _run_translation_search(
+            **args, best_scale=candidate["scale"], anchor_normal=anchor_normal, object_front=object_front,
+            n_iterations=N_TRANSLATION_ITERATIONS, initial_step=extent * INITIAL_TRANSLATION_RATIO,
+        )
+    _write_stage_json(out / "history.json", history)
+    return history[-1]["selected_candidate"]
+
+
+def get_cached_front_view(mesh_path: str, decision_server: str | None = None) -> int | None:
     """Return the front view chosen for this base mesh, including failed insertions."""
-    return _FRONT_VIEW_CACHE.get(str(Path(mesh_path).expanduser().resolve()))
+    return _FRONT_VIEW_CACHE.get((str(Path(mesh_path).expanduser().resolve()), decision_server, camera_profile()))
 
 def _debug_print(*args, **kwargs):
     """Print diagnostics only when the module-level debug flag is enabled."""
@@ -105,10 +400,11 @@ def insertion_tool(
         component_name: str | None = None,
         front_view: int | None = None,
         return_metadata: bool = False,
-        feedback: str | None = None,
+        feedback: dict[str, str] | str | None = None,
         reference_model_path: str | None = None,
         removed_part_name: str | None = None,
         removed_part_bounds: list[list[float]] | None = None,
+        checkpoint_path: str | None = None,
 ) -> str | dict:
     """
     Insert an existing component into a base 3D model using VLM-guided fitting.
@@ -124,16 +420,17 @@ def insertion_tool(
         front_view: 1-based index of the base object's front among the 24 views;
             when omitted, it is selected once and cached for this mesh.
         return_metadata: Include the front view with the output path for the agent.
-        feedback: Verifier feedback on a rejected attempt at this placement.
+        feedback: Verifier corrections keyed by stage. A legacy string applies to translation.
         reference_model_path: Original input mesh for matched reference views.
         removed_part_name: Name of the part being replaced.
         removed_part_bounds: World-space bounds of the deleted selection.
+        checkpoint_path: Existing run directory for retrying from the earliest rejected stage.
 
     Returns:
         Absolute path to the exported combined GLB scene.
     """
     initial_path = Path(initial_model_path).expanduser().resolve()
-    component_path = Path(object_to_add_path).expanduser()
+    component_path = Path(object_to_add_path).expanduser().resolve()
     directions = _normalize_directions(directions)
     if not placement_prompt or not placement_prompt.strip():
         raise ValueError("placement_prompt must not be empty")
@@ -147,9 +444,9 @@ def insertion_tool(
         request += (f"\nReplace the former {removed_part_name} at its original attachment site. "
                     "Use its position and direction as the reference for the replacement unless "
                     "the user specifies a change. Avoid floating above the attachment site.")
-    if feedback and feedback.strip():
-        request += ("\nVerifier feedback from the previous attempt at this insertion "
-                    "(use it to correct the placement): " + feedback.strip())
+    if isinstance(feedback, str):
+        feedback = {"translation": feedback.strip()} if feedback.strip() else {}
+    feedback = feedback or {}
     random.seed(SEED)
     np.random.seed(SEED)
     if SELECTION_MODE not in {"selection", "ranking"}:
@@ -162,8 +459,6 @@ def insertion_tool(
         raise ValueError("Invalid view counts")
     if min(N_SCALE_ITERATIONS, N_ROTATION_ITERATIONS, N_TRANSLATION_ITERATIONS) < 1:
         raise ValueError("All search stages must run at least once")
-    run_dir = OUTPUT_ROOT / f"{initial_path.stem}_{datetime.now():%Y%m%d_%H%M%S_%f}"
-    run_dir.mkdir(parents=True, exist_ok=False)
     config_snapshot = {
         "initial_model_path": str(initial_path),
         "object_to_add_path": str(component_path),
@@ -174,13 +469,34 @@ def insertion_tool(
         "ollama_host": OLLAMA_HOST,
         "orientation_model": MODEL_NAME,
         "fitting_model": FITTING_MODEL,
+        "decision_server_url": DECISION_SERVER_URL,
+        "decision_server_model": DECISION_SERVER_MODEL if DECISION_SERVER_URL else None,
+        "camera_profile": camera_profile(),
         "front_view": front_view,
         "reference_model_path": reference_model_path,
         "removed_part_name": removed_part_name,
         "removed_part_bounds": removed_part_bounds,
         "feedback": feedback,
     }
-    (run_dir / "config.json").write_text(json.dumps(config_snapshot, indent=2), encoding="utf-8")
+    if checkpoint_path:
+        run_dir = Path(checkpoint_path).resolve()
+        saved = json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        identity = ("initial_model_path", "object_to_add_path", "directions", "placement_prompt",
+                    "component_name", "reference_model_path", "removed_part_name", "removed_part_bounds")
+        if any(saved[key] != config_snapshot[key] for key in identity):
+            raise ValueError("Insertion checkpoint belongs to a different edit")
+        if saved.get("camera_profile", "fibonacci") != config_snapshot["camera_profile"]:
+            raise ValueError("Insertion checkpoint uses a different camera profile")
+        if front_view is None:
+            front_view = saved.get("front_view")
+            config_snapshot["front_view"] = front_view
+        first_failed = next((stage for stage in INSERTION_STAGES if feedback.get(stage)), None)
+        if first_failed:
+            _invalidate_insertion_stages(run_dir, first_failed)
+    else:
+        run_dir = (OUTPUT_ROOT / f"{initial_path.stem}_{datetime.now():%Y%m%d_%H%M%S_%f}").resolve()
+        run_dir.mkdir(parents=True, exist_ok=False)
+    _write_stage_json(run_dir / "config.json", config_snapshot)
     _debug_print(f"Run directory: {run_dir}")
 
     # 1. Prepare meshes and render reference views.
@@ -197,61 +513,74 @@ def insertion_tool(
     if base_extent <= 0 or new_object_mesh_fit.extents.max() <= 0:
         raise ValueError("Mesh has zero extent")
 
-    rendered_info = render_n_views(
-        base_o3d, n_views=N_BASE_VIEWS, output_dir=str(run_dir / "base_views"),
-        width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE,
-        is_objaverse_model=False
-    )
-    rendered_new_object_info = render_n_views(
-        part_o3d, n_views=N_PART_VIEWS, output_dir=str(run_dir / "component_views"),
-        width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=PART_FRAME_SCALE,
-        is_objaverse_model=False
-    )
-    views_grid_path = run_dir / "base_views_grid.png"
-    reference_grid_path = views_grid_path
-    reference_views = {}
     reference_scene = None
     if reference_model_path:
         reference_path = Path(reference_model_path).expanduser().resolve()
-        if reference_path == initial_path and not REMOVE_BASE_PLATFORM:
-            reference_scene = base_scene
-            before = rendered_info
-        else:
-            reference_scene = _load_scene(reference_path)
-            camera_views = _rendered_info_to_views(base_o3d, rendered_info)
-            before = render_n_views(
-                reference_scene, views=camera_views, output_dir=str(run_dir / "before_views"),
-                width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE,
-                is_objaverse_model=False, camera_frame=(base_center, base_extent),
-            )
-            reference_grid_path = run_dir / "before_views_grid.png"
-            with _create_views_grid(before) as before_grid:
-                before_grid.save(reference_grid_path)
-        reference_views = {i: path for i, (_, path) in enumerate(before)}
+        reference_scene = base_scene if reference_path == initial_path else _load_scene(reference_path)
+    prepared_path = run_dir / "prepared_views.json"
+    if prepared_path.is_file():
+        prepared = json.loads(prepared_path.read_text(encoding="utf-8"))
+        rendered_info = [(np.asarray(eye), path) for eye, path in prepared["base"]]
+        rendered_new_object_info = [(np.asarray(eye), path) for eye, path in prepared["component"]]
+        reference_views = dict(enumerate(prepared["reference"]))
+        reference_grid_path = Path(prepared["reference_grid"])
+    else:
+        rendered_info = timed_render(
+            render_n_views, base_o3d, label="Current mesh views", debug=debug, n_views=N_BASE_VIEWS, output_dir=str(run_dir / "base_views"),
+            width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE,
+            is_objaverse_model=False
+        )
+        rendered_new_object_info = timed_render(
+            render_n_views, part_o3d, label="Component views", debug=debug, n_views=N_PART_VIEWS, output_dir=str(run_dir / "component_views"),
+            width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=PART_FRAME_SCALE,
+            is_objaverse_model=False
+        )
+        views_grid_path = run_dir / "base_views_grid.png"
+        reference_grid_path = views_grid_path
+        reference_views = {}
+        if reference_model_path:
+            if reference_path == initial_path and not REMOVE_BASE_PLATFORM:
+                before = rendered_info
+            else:
+                camera_views = _rendered_info_to_views(base_o3d, rendered_info)
+                before = timed_render(
+                    render_n_views, reference_scene, label="Original mesh views", debug=debug, views=camera_views, output_dir=str(run_dir / "before_views"),
+                    width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE,
+                    is_objaverse_model=False, camera_frame=(base_center, base_extent),
+                )
+                reference_grid_path = run_dir / "before_views_grid.png"
+                with _create_views_grid(before) as before_grid:
+                    before_grid.save(reference_grid_path)
+            reference_views = {i: path for i, (_, path) in enumerate(before)}
 
-    views_grid = _create_views_grid(rendered_info)
-    views_grid.save(views_grid_path)
-    part_grid = _create_views_grid(rendered_new_object_info, cols=min(6, N_PART_VIEWS))
-    part_grid.save(run_dir / "component_views_grid.png")
-    if debug and SHOW_PREVIEWS:
-        display(views_grid, part_grid)
-    views_grid.close()
-    part_grid.close()
-    del views_grid, part_grid
+        views_grid = _create_views_grid(rendered_info)
+        views_grid.save(views_grid_path)
+        part_grid = _create_views_grid(rendered_new_object_info, cols=min(6, N_PART_VIEWS))
+        part_grid.save(run_dir / "component_views_grid.png")
+        if debug and SHOW_PREVIEWS:
+            display(views_grid, part_grid)
+        views_grid.close()
+        part_grid.close()
+        del views_grid, part_grid
+
+        _write_stage_json(prepared_path, {
+            "base": rendered_info, "component": rendered_new_object_info,
+            "reference": list(reference_views.values()), "reference_grid": str(reference_grid_path),
+        })
 
     # 2. Semantic front, object-centric axes, relevant cameras.
     _log_stage("2 / 8 | Semantic orientation and relevant views")
     if front_view is None:
-        front_view = get_cached_front_view(str(initial_path))
+        front_view = get_cached_front_view(str(initial_path), DECISION_SERVER_URL)
     orientation = _estimate_object_orientation(
         base_mesh_fit, rendered_info,
         grid_path=str(reference_grid_path),
         ollama_host=OLLAMA_HOST, model_name=MODEL_NAME, front_view=front_view
     )
     front_view = orientation["front_view_idx"] + 1
-    _FRONT_VIEW_CACHE[str(initial_path)] = front_view
+    _FRONT_VIEW_CACHE[(str(initial_path), DECISION_SERVER_URL, camera_profile())] = front_view
     config_snapshot["front_view"] = front_view
-    (run_dir / "config.json").write_text(json.dumps(config_snapshot, indent=2), encoding="utf-8")
+    _write_stage_json(run_dir / "config.json", config_snapshot)
     classified_views = _classify_views(rendered_info, orientation)
     selected_views = _select_relevant_views(classified_views, directions,
                                             threshold=VIEW_THRESHOLD, max_views=MAX_ANCHOR_VIEWS)
@@ -262,143 +591,237 @@ def insertion_tool(
 
     # 3. Predict attachment points; select a real surface sample from the largest cluster.
     _log_stage("3 / 8 | Attachment point prediction")
-    anchor_points, anchor_normals = [], []
-    for i in selected_views:
-        eye_pos, view_path = rendered_info[i]
-        point_2d = _generate_attachment_point(
-            ollama_host=OLLAMA_HOST, image_path=view_path,
-            rendered_new_object_info=rendered_new_object_info,
-            user_prompt=request, model_name=MODEL_NAME, before_image=reference_views.get(i),
-        )
-        if point_2d is None:
-            _debug_print(f"View {i + 1}: VLM rejected")
-            continue
+    def grounding_evidence(out, point, normal, voxels=None):
+        camera_directions = [_normalize(np.asarray(eye) - point) for eye, _ in rendered_info]
+        facing = [float(np.dot(direction, normal)) for direction in camera_directions]
+        first = int(np.argmax(facing))
+        visible = [i for i, score in enumerate(facing) if i != first and score > 0.3]
+        indices = [first]
+        if visible:
+            indices.append(min(visible, key=lambda i: np.dot(camera_directions[first], camera_directions[i])))
+        relevant_primary = False
+        if voxels is None:
+            indices, relevant_primary = _anchor_review_views(
+                base_o3d, point, rendered_info, selected_views, base_center, base_extent, first,
+            )
+        else:
+            outward = [_normalize(np.asarray(eye) - base_center) for eye, _ in rendered_info]
+            side = orientation["left"]
+            if np.dot(point - base_center, side) < 0:
+                side = -side
+            profile = int(np.argmax(np.asarray(outward) @ side))
+            indices = list(dict.fromkeys((profile, orientation["front_view_idx"], *indices)))
+        images, roles = [], []
+        for i in indices:
+            eye = rendered_info[i][0]
+            preview = _render_grounding_diagnostic(
+                base_mesh_fit, point, eye, _auto_camera_up(base_center, eye),
+                out / f"view_{i + 1:02d}.png", anchor_normal=normal, voxel_points=voxels,
+                image_size=DIAGNOSTIC_SIZE, frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO,
+            )
+            images.append(preview)
+            camera_label = f"camera {i + 1}"
+            if voxels is None and i == indices[0] and relevant_primary:
+                camera_label += " (primary relevant view)"
+            if voxels is not None:
+                if i == profile:
+                    camera_label += " (profile on the marker's side)"
+                elif i == orientation["front_view_idx"]:
+                    camera_label += " (front view)"
+            roles.append(f"current mesh with markers, {camera_label}")
+            if i in reference_views and (voxels is not None or reference_scene is not base_scene):
+                images.append(reference_views[i])
+                roles.append(f"original mesh, {camera_label}")
+        if voxels is not None:
+            images.append(rendered_new_object_info[0][1])
+            roles.append("standalone component")
         if debug and SHOW_PREVIEWS:
-            fig, ax = plt.subplots(figsize=(4, 4))
-            ax.imshow(Image.open(view_path))
-            ax.scatter(*point_2d, c="red", s=60)
-            ax.set_title(f"Attachment point view {i + 1}")
-            ax.axis("off")
-            plt.show()
-            plt.close(fig)
-        point_3d, normal = _pixel_to_3d(base_mesh_fit, point_2d, eye_pos,
-                                        width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
-                                        frame_scale=FRAME_SCALE)
-        if point_3d is None:
-            _debug_print(f"View {i + 1}: ray missed")
-            continue
-        anchor_points.append(point_3d)
-        anchor_normals.append(normal)
-        _debug_print(f"View {i + 1}: {point_3d}")
-    anchor_points = np.asarray(anchor_points)
-    anchor_normals = np.asarray(anchor_normals)
-    if removed_part_bounds is not None and len(anchor_points):
-        bounds = np.asarray(removed_part_bounds, dtype=float)
-        if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or np.any(bounds[0] > bounds[1]):
-            raise ValueError("Invalid bounds for the removed part")
-        margin = base_extent * 0.06
-        nearby = np.all((anchor_points >= bounds[0] - margin)
-                        & (anchor_points <= bounds[1] + margin), axis=1)
-        if not nearby.any():
-            raise ValueError("No surface anchor found: all predictions missed the removed part's region")
-        _debug_print(f"Anchors near removed part: {nearby.sum()}/{len(nearby)}")
-        anchor_points, anchor_normals = anchor_points[nearby], anchor_normals[nearby]
-    anchor_point, anchor_normal = _select_anchor_cluster(
-        anchor_points, anchor_normals, base_extent, ANCHOR_CLUSTER_RADIUS, ANCHOR_MIN_SAMPLES
+            _show_image(images[0], PREVIEW_SIZE)
+        return images, ", ".join(roles)
+
+    def verify_grounding(stage, candidate, stage_request):
+        verification_request = stage_request
+        if stage == "anchor":
+            half = _anchor_lateral_half(candidate["point"], base_center, orientation["left"], base_extent)
+            side_verdict = _anchor_side_verdict(half, directions)
+            if side_verdict is not None:
+                return side_verdict
+            verification_request = _anchor_verification_request(request, half)
+            front_alignment = float(np.dot(candidate["normal"], orientation["front"]))
+            side_alignment = abs(float(np.dot(candidate["normal"], orientation["left"])))
+            if front_alignment > max(0.65, side_alignment):
+                verification_request += ("\nThe local surface at the marker faces predominantly "
+                                         "forward. Use the images to check that this surface matches "
+                                         "the requested attachment region.")
+        return _verify_insertion_stage(stage, verification_request, candidate["images"], candidate["image_roles"])
+
+    def propose_anchor(stage_request, out, previous):
+        if len({"left", "right"}.intersection(directions)) == 1:
+            stage_request += (
+                "\nImage 1 already shows the intended attachment side facing the camera. "
+                "Place the contact point on the visible surface of that flank. Use visible "
+                "landmarks to locate the requested position on the flank, including how far "
+                "forward or back and how high or low it should be."
+            )
+        _debug_print(f"Anchor request ({out.name}):\n{stage_request}")
+        anchor_points, anchor_normals = [], []
+        for i in selected_views:
+            eye_pos, view_path = rendered_info[i]
+            point_2d = _generate_attachment_point(
+                ollama_host=OLLAMA_HOST, image_path=view_path,
+                rendered_new_object_info=rendered_new_object_info,
+                user_prompt=stage_request, model_name=MODEL_NAME, before_image=reference_views.get(i),
+            )
+            if point_2d is None:
+                _debug_print(f"View {i + 1}: VLM rejected")
+                continue
+            if debug and SHOW_PREVIEWS:
+                fig, ax = plt.subplots(figsize=(4, 4))
+                ax.imshow(Image.open(view_path))
+                ax.scatter(*point_2d, c="red", s=60)
+                ax.set_title(f"Attachment point view {i + 1}")
+                ax.axis("off")
+                plt.show()
+                plt.close(fig)
+            point_3d, normal = _pixel_to_3d(base_mesh_fit, point_2d, eye_pos,
+                                            width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
+                                            frame_scale=FRAME_SCALE)
+            if point_3d is None:
+                _debug_print(f"View {i + 1}: ray missed")
+                continue
+            anchor_points.append(point_3d)
+            anchor_normals.append(normal)
+            _debug_print(f"View {i + 1}: {point_3d}")
+        anchor_points = np.asarray(anchor_points)
+        anchor_normals = np.asarray(anchor_normals)
+        rejected_paths = [
+            *sorted((run_dir / "anchor").glob("attempt_*/rejected_point.json")),
+            *sorted((run_dir / "voxel").glob("attempt_*/rejected_anchor.json")),
+        ]
+        if len(anchor_points) and rejected_paths:
+            rejected = np.asarray([json.loads(path.read_text(encoding="utf-8")) for path in rejected_paths])
+            distances = np.linalg.norm(anchor_points[:, None] - rejected[None, :], axis=2)
+            keep = (distances >= 0.06 * base_extent).all(axis=1)
+            if not keep.any():
+                correction = stage_request.partition("\nVerifier correction for anchor only: ")[2]
+                raise InsertionStageError(
+                    "anchor", correction or "Choose a new contact point on the requested side.", run_dir,
+                )
+            _debug_print(f"Anchors outside rejected areas: {keep.sum()}/{len(keep)}")
+            anchor_points, anchor_normals = anchor_points[keep], anchor_normals[keep]
+        if removed_part_bounds is not None and len(anchor_points):
+            bounds = np.asarray(removed_part_bounds, dtype=float)
+            if bounds.shape != (2, 3) or not np.isfinite(bounds).all() or np.any(bounds[0] > bounds[1]):
+                raise ValueError("Invalid bounds for the removed part")
+            margin = base_extent * 0.06
+            nearby = np.all((anchor_points >= bounds[0] - margin)
+                            & (anchor_points <= bounds[1] + margin), axis=1)
+            if not nearby.any():
+                raise InsertionStageError("anchor", "All predictions missed the removed part's region", run_dir)
+            _debug_print(f"Anchors near removed part: {nearby.sum()}/{len(nearby)}")
+            anchor_points, anchor_normals = anchor_points[nearby], anchor_normals[nearby]
+        try:
+            anchor_point, anchor_normal = _select_anchor_cluster(
+                anchor_points, anchor_normals, base_extent, ANCHOR_CLUSTER_RADIUS, ANCHOR_MIN_SAMPLES
+            )
+        except ValueError as exc:
+            if not str(exc).startswith("No surface anchor found:"):
+                raise
+            raise InsertionStageError("anchor", str(exc), run_dir) from exc
+        if np.linalg.norm(anchor_normal) < 1e-8:
+            raise InsertionStageError("anchor", "Choose a point on a valid mesh surface", run_dir)
+        _debug_print("Anchor:", anchor_point, "Normal:", anchor_normal)
+        images, roles = grounding_evidence(out, anchor_point, anchor_normal)
+        return {"point": anchor_point, "normal": anchor_normal, "images": images, "image_roles": roles}
+
+    anchor = _run_checked_stage(
+        "anchor", run_dir, request, feedback.get("anchor"), propose_anchor,
+        lambda candidate, prompt: verify_grounding("anchor", candidate, prompt),
     )
-    if np.linalg.norm(anchor_normal) < 1e-8:
-        raise ValueError("Invalid anchor normal")
-    _debug_print("Anchor:", anchor_point, "Normal:", anchor_normal)
-    # Choose a diagnostic camera looking toward the selected surface point.
-    # This does not change the grounding or fitting camera sets.
-    diagnostic_idx = max(range(len(rendered_info)), key=lambda i: float(np.dot(
-        _normalize(np.asarray(rendered_info[i][0]) - anchor_point), _normalize(anchor_normal))))
-    diagnostic_eye = np.asarray(rendered_info[diagnostic_idx][0])
-    diagnostic_up = _auto_camera_up(base_center, diagnostic_eye)
-    if debug:
-        anchor_preview = _render_grounding_diagnostic(
-            base_mesh_fit, anchor_point, diagnostic_eye, diagnostic_up,
-            run_dir / "final_anchor.png", image_size=DIAGNOSTIC_SIZE,
+    anchor_point, anchor_normal = np.asarray(anchor["point"]), np.asarray(anchor["normal"])
+
+    # 4–5. Predict view boxes, vote in 3D, and verify the resulting volume.
+    _log_stage("4–5 / 8 | Bounding boxes and voxel voting")
+    def propose_voxel(stage_request, out, previous):
+        anchor_rendered_info = timed_render(
+            _rerender_scene_with_anchor, label="Anchor-marked views", debug=debug,
+            mesh=base_mesh_fit, anchor_point=anchor_point, anchor_normal=anchor_normal,
+            rendered_info=rendered_info,
+            output_dir=str(out / "anchor_views"), width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
             frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO,
-            anchor_normal=anchor_normal
+            camera_frame=(base_center, base_extent) if reference_views else None,
         )
-        _debug_print("Final 3D anchor")
-        if SHOW_PREVIEWS:
-            _show_image(anchor_preview, PREVIEW_SIZE)
+        # Anchor rendering uses combined base + marker bounds; match them for projection.
+        marker = _create_anchor_marker(base_extent, anchor_point, anchor_normal, MARKER_RADIUS_RATIO)
+        render_bbox = (base_o3d + marker).get_axis_aligned_bounding_box()
+        render_center, render_extent = ((base_center, base_extent) if reference_views
+                                        else (render_bbox.get_center(), render_bbox.get_max_extent()))
+        inserted_object_image_paths = [path for _, path in rendered_new_object_info[:N_REFERENCE_VIEWS]]
+        relative_bbox_results = []
+        for i, (eye_pos, view_path) in enumerate(anchor_rendered_info):
+            camera_up = _auto_camera_up(base_center, eye_pos)
+            anchor_2d = _project_points_to_image(
+                np.array([anchor_point]), eye_pos, render_center, render_extent,
+                width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE, up=camera_up
+            )[0]
+            if not _is_anchor_visible(view_path, anchor_2d, radius=ANCHOR_VISIBILITY_RADIUS):
+                _debug_print(f"View {i + 1:03d}: anchor not visible")
+                continue
+            result = _generate_relative_insertion_bbox(
+                ollama_host=OLLAMA_HOST, image_path=view_path, reference_images=inserted_object_image_paths,
+                anchor_2d=anchor_2d, user_prompt=stage_request, model_name=MODEL_NAME,
+                before_image=reference_views.get(i),
+            )
+            result.update(view_idx=i, eye_pos=eye_pos, image_path=view_path, up=camera_up, anchor_2d=anchor_2d)
+            relative_bbox_results.append(result)
+            _debug_print(f"View {i + 1:03d}: {result['bbox_2d']}")
+            if debug and SHOW_PREVIEWS:
+                _visualize_bbox_result(view_path, result)
+        _debug_print("Valid bounding boxes:", sum(r["is_found"] for r in relative_bbox_results))
 
-    # 4. Anchor-marked views and relative bounding boxes (absolute image coordinates).
-    _log_stage("4 / 8 | Bounding box prediction")
-    anchor_rendered_info = _rerender_scene_with_anchor(
-        mesh=base_mesh_fit, anchor_point=anchor_point, anchor_normal=anchor_normal,
-        rendered_info=rendered_info,
-        output_dir=str(run_dir / "anchor_views"), width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE,
-        frame_scale=FRAME_SCALE, marker_radius_ratio=MARKER_RADIUS_RATIO,
-        camera_frame=(base_center, base_extent) if reference_views else None,
-    )
-    # Anchor rendering uses combined base + marker bounds; match them for projection.
-    marker = _create_anchor_marker(base_extent, anchor_point, anchor_normal, MARKER_RADIUS_RATIO)
-    render_bbox = (base_o3d + marker).get_axis_aligned_bounding_box()
-    render_center, render_extent = ((base_center, base_extent) if reference_views
-                                    else (render_bbox.get_center(), render_bbox.get_max_extent()))
-    inserted_object_image_paths = [path for _, path in rendered_new_object_info[:N_REFERENCE_VIEWS]]
-    relative_bbox_results = []
-    for i, (eye_pos, view_path) in enumerate(anchor_rendered_info):
-        camera_up = _auto_camera_up(base_center, eye_pos)
-        anchor_2d = _project_points_to_image(
-            np.array([anchor_point]), eye_pos, render_center, render_extent,
-            width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE, up=camera_up
-        )[0]
-        if not _is_anchor_visible(view_path, anchor_2d, radius=ANCHOR_VISIBILITY_RADIUS):
-            _debug_print(f"View {i + 1:03d}: anchor not visible")
-            continue
-        result = _generate_relative_insertion_bbox(
-            ollama_host=OLLAMA_HOST, image_path=view_path, reference_images=inserted_object_image_paths,
-            anchor_2d=anchor_2d, user_prompt=request, model_name=MODEL_NAME,
-            before_image=reference_views.get(i),
+        # 5. Multi-view voxel voting and initial candidate transformation.
+        _log_stage("5 / 8 | Voxel voting and initialization")
+        voxel_points, voxel_size = _create_voxel_grid(base_mesh_fit, resolution=VOXEL_RESOLUTION, padding=VOXEL_PADDING)
+        if not any(result["is_found"] and result["bbox_2d"] is not None for result in relative_bbox_results):
+            raise InsertionStageError("voxel", "No usable view box. Bound the intended volume around the visible anchor.", run_dir)
+        relative_voxel_scores = _vote_for_voxels(
+            voxel_points, relative_bbox_results, render_center, render_extent,
+            width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE
         )
-        result.update(view_idx=i, eye_pos=eye_pos, image_path=view_path, up=camera_up, anchor_2d=anchor_2d)
-        relative_bbox_results.append(result)
-        _debug_print(f"View {i + 1:03d}: {result['bbox_2d']}")
-        if debug and SHOW_PREVIEWS:
-            _visualize_bbox_result(view_path, result)
-    _debug_print("Valid bounding boxes:", sum(r["is_found"] for r in relative_bbox_results))
+        selected_voxels = voxel_points[relative_voxel_scores >= VOXEL_THRESHOLD]
+        if len(selected_voxels) == 0:
+            raise InsertionStageError("voxel", "The view boxes disagree. Draw consistent bounds around the intended volume.", run_dir)
+        _debug_print(f"Selected voxels: {len(selected_voxels)} / {len(voxel_points)}")
+        fitting_views = _select_fitting_views(
+            relative_bbox_results, selected_views, rendered_info, base_center, orientation["front"],
+            n_views=N_FITTING_VIEWS
+        )
+        if not fitting_views:
+            raise InsertionStageError("voxel", "No relevant view has a usable insertion bounding box", run_dir)
+        voxel_margin = voxel_size / 2.0
+        bounds = np.array([selected_voxels.min(axis=0) - voxel_margin,
+                           selected_voxels.max(axis=0) + voxel_margin])
+        np.savez_compressed(out / "grounding.npz", anchor_point=anchor_point, anchor_normal=anchor_normal,
+                            selected_voxels=selected_voxels, voxel_size=voxel_size)
+        images, roles = grounding_evidence(out, anchor_point, anchor_normal, selected_voxels)
+        return {"bounds": bounds, "fitting_views": fitting_views, "images": images, "image_roles": roles,
+                "grounding_path": str(out / "grounding.npz")}
 
-    # 5. Multi-view voxel voting and initial candidate transformation.
-    _log_stage("5 / 8 | Voxel voting and initialization")
-    voxel_points, voxel_size = _create_voxel_grid(base_mesh_fit, resolution=VOXEL_RESOLUTION, padding=VOXEL_PADDING)
-    relative_voxel_scores = _vote_for_voxels(
-        voxel_points, relative_bbox_results, render_center, render_extent,
-        width=BASE_IMAGE_SIZE, height=BASE_IMAGE_SIZE, frame_scale=FRAME_SCALE
+    voxel = _run_checked_stage(
+        "voxel", run_dir, request, feedback.get("voxel"), propose_voxel,
+        lambda candidate, prompt: verify_grounding("voxel", candidate, prompt),
     )
-    selected_voxels = voxel_points[relative_voxel_scores >= VOXEL_THRESHOLD]
-    if len(selected_voxels) == 0:
-        raise ValueError("No voxels satisfy the voting threshold")
-    _debug_print(f"Selected voxels: {len(selected_voxels)} / {len(voxel_points)}")
-    np.savez_compressed(run_dir / "grounding.npz", anchor_point=anchor_point, anchor_normal=anchor_normal,
-                        selected_voxels=selected_voxels, voxel_size=voxel_size)
-    if debug:
-        voxel_preview = _render_grounding_diagnostic(
-            base_mesh_fit, anchor_point, diagnostic_eye, diagnostic_up,
-            run_dir / "selected_voxels.png", voxel_points=selected_voxels,
-            image_size=DIAGNOSTIC_SIZE, frame_scale=FRAME_SCALE,
-            marker_radius_ratio=MARKER_RADIUS_RATIO, anchor_normal=anchor_normal
-        )
-        _debug_print("Selected voxel centers")
-        if SHOW_PREVIEWS:
-            _show_image(voxel_preview, PREVIEW_SIZE)
-    fitting_views = _select_fitting_views(
-        relative_bbox_results, selected_views, rendered_info, base_center, orientation["front"],
-        n_views=N_FITTING_VIEWS
-    )
-    if not fitting_views:
-        raise ValueError("No valid fitting views: no relevant view has a usable insertion bounding box")
+    fitting_views = voxel["fitting_views"]
+    voxel_bounds = np.asarray(voxel["bounds"])
     _debug_print(f"Fitting primary view: {fitting_views[0]['view_idx'] + 1}; "
                  f"side azimuths (degrees): {[v['azimuth_deg'] for v in fitting_views[1:]]}")
-    init_scale, base_rotation, base_translation, attachment_axis_local = _initialize_scale_transform(
-        base_mesh_fit, new_object_mesh_fit, selected_voxels, anchor_point, anchor_normal,
+    init_scale, base_rotation, base_translation = _initialize_scale_transform(
+        base_mesh_fit, new_object_mesh_fit, voxel_bounds, anchor_point, anchor_normal,
         penetration_ratio=PENETRATION_RATIO
     )
-    _debug_print("Initial scale:", init_scale)
+    _debug_print("Initial scale (unrotated voxel fit):", init_scale)
+
+    _frame_fitting_closeups(fitting_views, base_center, base_extent, anchor_point, voxel_bounds)
 
     # Render before/candidate pairs using the fitting cameras and projection.
     comparison_before_views, comparison_indices = [], []
@@ -408,11 +831,18 @@ def insertion_tool(
             f"view_{index + 1:02d}": (fitting_views[index]["eye_pos"], fitting_views[index]["up"])
             for index in comparison_indices
         }
-        comparison_before_views = [path for _, path in render_n_views(
-            reference_scene, views=comparison_cameras, output_dir=str(run_dir / "before_fitting_views"),
-            width=FITTING_IMAGE_SIZE, height=FITTING_IMAGE_SIZE, frame_scale=FITTING_FRAME_SCALE,
-            is_objaverse_model=False, camera_frame=(base_center, base_extent),
-        )]
+        reference_frame = fitting_views[comparison_indices[0]].get("camera_frame", (base_center, base_extent))
+        comparison_file = Path(voxel["grounding_path"]).with_name("comparison_views.json")
+        if comparison_file.is_file():
+            comparison_before_views = json.loads(comparison_file.read_text(encoding="utf-8"))
+        else:
+            comparison_before_views = [path for _, path in timed_render(
+                render_n_views, reference_scene, label="Matched original views", debug=debug, views=comparison_cameras,
+                output_dir=str(comparison_file.parent / "before_fitting_views"),
+                width=FITTING_IMAGE_SIZE, height=FITTING_IMAGE_SIZE, frame_scale=FITTING_FRAME_SCALE,
+                is_objaverse_model=False, camera_frame=reference_frame,
+            )]
+            _write_stage_json(comparison_file, comparison_before_views)
     comparison_images = list(zip(comparison_indices, comparison_before_views))
 
     # Shared fitting settings: all stages see the same cameras and image layout.
@@ -421,55 +851,34 @@ def insertion_tool(
                           show_intermediate=debug and SHOW_PREVIEWS, preview_size=PREVIEW_SIZE,
                           save_candidate_grids=debug, before_views=comparison_images)
 
-    # 6. Scale: update size AND pivot-compensated translation.
-    _log_stage("6 / 8 | Scale search")
-    scale_history = _run_scale_search(
-        base_mesh=base_mesh_fit, new_object_mesh=new_object_mesh_fit, fitting_views=fitting_views,
-        base_rotation=base_rotation, base_translation=base_translation, init_scale=init_scale,
-        anchor_point=anchor_point, user_prompt=request, output_root=str(run_dir / "scale_search"),
-        n_iterations=N_SCALE_ITERATIONS, n_candidates=N_SCALE_CANDIDATES,
-        initial_radius=INITIAL_SCALE_RADIUS, **search_options
-    )
-    best_scale_candidate = scale_history[-1]["selected_candidate"]
-    best_scale = best_scale_candidate["scale"]
-    best_scale_rotation = best_scale_candidate["rotation"].copy()
-    best_scale_translation = best_scale_candidate["translation"].copy()
+    search_base = dict(base_mesh=base_mesh_fit, new_object_mesh=new_object_mesh_fit,
+                       fitting_views=fitting_views, anchor_point=anchor_point, **search_options)
+    initial = {"scale": init_scale, "rotation": base_rotation, "translation": base_translation}
 
-    # 7. Rotation: start from the complete selected scale transformation.
-    _log_stage("7 / 8 | Rotation search")
-    rotation_history = _run_rotation_search(
-        base_mesh=base_mesh_fit, new_object_mesh=new_object_mesh_fit, fitting_views=fitting_views,
-        anchor_point=anchor_point, best_scale=best_scale, base_rotation=best_scale_rotation,
-        base_translation=best_scale_translation, user_prompt=request,
-        output_root=str(run_dir / "rotation_search"), n_iterations=N_ROTATION_ITERATIONS,
-        initial_angle_step=INITIAL_ANGLE_STEP, **search_options
-    )
-    best_rotation_candidate = rotation_history[-1]["selected_candidate"]
-    best_rotation = best_rotation_candidate["rotation"].copy()
-    best_rotation_translation = best_rotation_candidate["translation"].copy()
+    # 6–8. Each accepted transform becomes the fixed input to the next stage.
+    selected = initial
+    for stage in INSERTION_STAGES[2:]:
+        _log_stage(f"{INSERTION_STAGES.index(stage) + 4} / 8 | {stage.capitalize()} search")
+        def propose_fit(stage_request, out, previous, *, scale_bounds=None):
+            return _search_fitting_stage(
+                stage, search_base, selected if scale_bounds else previous or selected, stage_request, out,
+                anchor_normal=anchor_normal, object_front=orientation["front"], extent=base_extent,
+                scale_bounds=scale_bounds,
+            )
 
-    # 8. Translation: keep the selected scale and rotation unchanged.
-    _log_stage("8 / 8 | Translation search and export")
-    translation_history = _run_translation_search(
-        base_mesh=base_mesh_fit, new_object_mesh=new_object_mesh_fit, fitting_views=fitting_views,
-        anchor_point=anchor_point, anchor_normal=anchor_normal, best_scale=best_scale,
-        base_rotation=best_rotation, base_translation=best_rotation_translation,
-        object_front=orientation["front"], user_prompt=request,
-        output_root=str(run_dir / "translation_search"), n_iterations=N_TRANSLATION_ITERATIONS,
-        initial_step=base_extent * INITIAL_TRANSLATION_RATIO, **search_options
-    )
-    best_translation_candidate = translation_history[-1]["selected_candidate"]
-    best_translation = best_translation_candidate["translation"].copy()
-
-    # Apply the final transform once to the ORIGINAL inserted mesh.
-    final_scale = best_scale
-    final_rotation = best_rotation.copy()
-    final_translation = best_translation.copy()
+        selected = _run_checked_stage(
+            stage, run_dir, request, feedback.get(stage), propose_fit,
+            lambda candidate, _: _verify_fitting_candidate(
+                stage, request, candidate, comparison_images,
+                scale_context=(base_mesh_fit, new_object_mesh_fit, orientation["front"], anchor_point,
+                               Path(candidate["collage_path"]).parent / "scale_verifier_views"),
+            ),
+        )
+    final_scale = selected["scale"]
+    final_rotation = np.asarray(selected["rotation"])
+    final_translation = np.asarray(selected["translation"])
     final_inserted_mesh = _transform_object_mesh(new_object_mesh_fit, final_scale, final_rotation, final_translation)
-    assert np.isclose(final_scale, best_translation_candidate["scale"])
-    assert np.allclose(final_rotation, best_translation_candidate["rotation"])
-    expected_vertices = (new_object_mesh_fit.vertices @ best_translation_candidate["rotation"].T
-                         * best_translation_candidate["scale"] + best_translation_candidate["translation"])
+    expected_vertices = new_object_mesh_fit.vertices @ final_rotation.T * final_scale + final_translation
     assert np.allclose(final_inserted_mesh.vertices, expected_vertices), "Final transform differs from VLM selection"
     del expected_vertices
     final_transform = np.eye(4)
@@ -478,31 +887,12 @@ def insertion_tool(
     final_scene = _assemble_scene(base_scene, component_scene, final_transform,
                                   base_fallback=base_mesh_fit if REMOVE_BASE_PLATFORM else None)
 
-    # Keep decisions and exact transforms for later model comparisons.
-    for name, history in [("scale", scale_history), ("rotation", rotation_history),
-                          ("translation", translation_history)]:
-        records = []
-        for step in history:
-            record = {key: value for key, value in step.items() if key not in {"candidate_infos", "selected_candidate"}}
-            record["candidates"] = [
-                {k: (v.tolist() if isinstance(v, np.ndarray) else v) for k, v in candidate.items() if k != "mesh"}
-                for candidate in step["candidate_infos"]
-            ]
-            record["selected_candidate"] = {
-                k: (v.tolist() if isinstance(v, np.ndarray) else v)
-                for k, v in step["selected_candidate"].items() if k != "mesh"
-            }
-            records.append(record)
-        (run_dir / f"{name}_history.json").write_text(json.dumps(records, indent=2), encoding="utf-8")
     (run_dir / "final_transform.json").write_text(json.dumps({
         "scale": float(final_scale), "rotation": final_rotation.tolist(),
         "translation": final_translation.tolist(), "matrix": final_transform.tolist()
     }, indent=2), encoding="utf-8")
     final_scene.export(str(run_dir / "final_edited_object.glb"))
-    final_view_paths = _render_scene_views_with_object(
-        base_mesh_fit, final_inserted_mesh, fitting_views, str(run_dir / "final_views"),
-        image_size=FITTING_IMAGE_SIZE, frame_scale=FITTING_FRAME_SCALE
-    )
+    final_view_paths = selected["view_paths"]
     _build_candidate_collage(final_view_paths, str(run_dir / "final_collage.png"))
     if debug and SHOW_PREVIEWS:
         _show_image(final_view_paths[0], PREVIEW_SIZE)
@@ -516,6 +906,7 @@ def insertion_tool(
         return result_path
     return {"mesh_path": result_path, "front_view": front_view,
             "insertion_metadata": {"component_name": component_name, "directions": directions,
+                                   "checkpoint_path": str(run_dir),
                                    "comparison_before_views": comparison_before_views,
                                    "comparison_after_views": [final_view_paths[i]
                                                               for i in comparison_indices],
@@ -598,14 +989,23 @@ Image 1 shows the current base object.
 The following images show the component to attach. An optional final BEFORE image
 is explicitly identified in the user message and shows the base object before editing.
 
-Imagine the component attached to the original object
-according to the user's instructions.
+Predict the center of the contact area on the base object's surface in Image 1.
+Image 1 was selected from cameras that face the requested object-relative
+directions. For a left-side request the camera is on the object's left side;
+for a right-side request it is on the object's right side. Combined directions
+can give an oblique view. Use this camera context to identify the relevant
+visible surface and use landmarks to locate the specific attachment region.
+The requested side is relative to the object; its location within the image
+can vary by camera. Choose a surface point that satisfies all requested
+directions.
 
-Predict the single point on the original object's
-surface where the new component should connect.
-
-The point represents the center of the contact area
-between the two objects.
+On a retry, apply the verifier's correction before choosing the point. If it
+names a landmark, locate it in Image 1 and use the specified region near it.
+If it says the previous point was on the opposite side, use the requested-side
+camera context and the object's visible landmarks to locate the correct surface.
+A relevant camera can still show adjacent surfaces or miss the exact attachment
+region. If the intended surface is hidden or ambiguous, return is_found=false
+and point_2d=null.
 
 Return coordinates relative to Image 1 only.
 Use integer coordinates normalized to [0, 1000].
@@ -679,8 +1079,7 @@ Do not prefer larger or more visually prominent components.
 Do not judge image quality.
 Focus on the relative size of the inserted component. If a BEFORE view shows the
 replaced part, use its proportions as the scale reference.
-Feedback about a gap, tilt, or offset is addressed in later stages. Do not select a
-different scale merely to hide those defects.
+Ignore orientation, position, gaps and overlap when comparing candidates.
 """,
     "rotation": """
 You are evaluating different orientations of a component
@@ -700,7 +1099,7 @@ Do not prefer larger or more visually prominent components.
 Do not judge image quality.
 Focus on the relative orientation of the inserted component. If replacing a part,
 compare its direction with the BEFORE view. Use feedback about tilt or facing to
-judge the rotation. Any position adjustment is handled in the translation stage.
+judge the rotation. Ignore relative size, position, gaps and overlap.
 """,
     "translation": """
 You are a visual evaluator of 3D object placement.
@@ -774,45 +1173,6 @@ def _normalize(v, eps=1e-8):
 
 
 
-
-
-def _rotation_matrix_from_vectors(a, b):
-    """
-    Rotation matrix that rotates vector a onto vector b.
-    """
-    a = _normalize(a)
-    b = _normalize(b)
-
-    cross = np.cross(a, b)
-    dot = np.clip(np.dot(a, b), -1.0, 1.0)
-
-    if np.linalg.norm(cross) < 1e-8:
-        if dot > 0:
-            return np.eye(3)
-        # 180-degree rotation around any orthogonal axis
-        ortho = np.array([1.0, 0.0, 0.0])
-        if abs(a[0]) > 0.9:
-            ortho = np.array([0.0, 1.0, 0.0])
-        axis = _normalize(np.cross(a, ortho))
-        return trimesh.transformations.rotation_matrix(np.pi, axis)[:3, :3]
-
-    s = np.linalg.norm(cross)
-    kmat = np.array([
-        [0, -cross[2], cross[1]],
-        [cross[2], 0, -cross[0]],
-        [-cross[1], cross[0], 0]
-    ])
-
-    R = np.eye(3) + kmat + kmat @ kmat * ((1 - dot) / (s ** 2))
-    return R
-
-
-def _mesh_extents_in_frame(mesh, R):
-    """
-    Extents of vertices after rotation R.
-    """
-    verts = mesh.vertices @ R.T
-    return verts.max(axis=0) - verts.min(axis=0)
 
 
 def _to_o3d_mesh(mesh_like, is_objaverse_model=False):
@@ -1005,13 +1365,12 @@ def _estimate_object_orientation(
 ):
     """Estimate object-centric coordinate axes."""
     if front_view is None:
-        client = ollama.Client(host=ollama_host)
         messages = [{"role": "system", "content": FRONT_VIEW_SELECTION_SYSTEM_PROMPT},
                     {"role": "user", "content": "Identify the most frontal view.",
                      "images": [str(grid_path)]}]
         for attempt in range(2):
-            response = client.chat(
-                model=model_name, messages=messages, format="json", think=False,
+            response = _decision_chat(
+                ollama_host, label="Front view", model=model_name, messages=messages, format="json", think=False,
                 options={"temperature": ORIENTATION_TEMPERATURE, "num_ctx": ORIENTATION_NUM_CTX,
                          "num_predict": ORIENTATION_NUM_PREDICT},
             )
@@ -1191,7 +1550,6 @@ def _generate_attachment_point(
             "The images between Image 1 and the BEFORE reference show the standalone component. "
             "Return coordinates for Image 1, the current object."
         )
-    client = ollama.Client(host=ollama_host)
 
     request = dict(
         model=model_name,
@@ -1214,10 +1572,10 @@ def _generate_attachment_point(
             "num_predict": ATTACHMENT_NUM_PREDICT
         }
     )
-    if debug:
+    if debug and not DECISION_SERVER_URL:
         _debug_print("3 / 8 | Attachment point | Ollama request:",
                      json.dumps(request, ensure_ascii=False, indent=2), flush=True)
-    response = client.chat(**request)
+    response = _decision_chat(ollama_host, label="Anchor", **request)
 
     content = response["message"]["content"]
     if not content or not content.strip():
@@ -1337,6 +1695,35 @@ def _auto_camera_up(center, eye):
     return np.array([0.0, 1.0, 0.0])
 
 
+def _anchor_review_views(mesh, point, rendered_info, relevant, center, extent, fallback):
+    """Choose one task-relevant camera and up to two distinct, visible views."""
+    eyes = np.asarray([eye for eye, _ in rendered_info])
+    camera_axes = eyes - center
+    camera_axes /= np.linalg.norm(camera_axes, axis=1, keepdims=True)
+    depths = np.einsum("ij,ij->i", eyes - point, camera_axes)
+    origins = point + depths[:, None] * camera_axes
+    rays = o3d.core.Tensor(np.column_stack((origins, -camera_axes)), dtype=o3d.core.Dtype.Float32)
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.t.geometry.TriangleMesh.from_legacy(mesh))
+    hit_depths = scene.cast_rays(rays)["t_hit"].numpy()
+    visible = np.flatnonzero((depths > 0) & (np.abs(hit_depths - depths) <= 0.005 * extent))
+    primary = next((index for index in relevant if index in visible), None)
+    relevant_primary = primary is not None
+    if primary is None:
+        primary = max(visible, key=lambda index: np.dot(camera_axes[index], camera_axes[fallback]),
+                      default=fallback)
+    selected = [primary]
+    remaining = [index for index in visible if index != primary]
+    while remaining and len(selected) < 3:
+        similarities = camera_axes[remaining] @ camera_axes[selected].T
+        best = int(np.argmin(similarities.max(axis=1)))
+        # Skip redundant views within 20 degrees of a camera already selected.
+        if similarities[best].max() > np.cos(np.deg2rad(20)):
+            break
+        selected.append(remaining.pop(best))
+    return selected, relevant_primary
+
+
 def _rendered_info_to_views(mesh_input, rendered_info):
     """
     Converts rendered info to {
@@ -1447,7 +1834,6 @@ def _generate_relative_insertion_bbox(
             "The images between Image 1 and the BEFORE reference show the standalone component. "
             "Return coordinates for Image 1, the current object."
         )
-    client = ollama.Client(host=ollama_host)
 
     request = dict(
         model=model_name,
@@ -1469,10 +1855,10 @@ def _generate_relative_insertion_bbox(
             "num_ctx": BBOX_NUM_CTX
         }
     )
-    if debug:
+    if debug and not DECISION_SERVER_URL:
         _debug_print("4 / 8 | Insertion bounding box | Ollama request:",
                      json.dumps(request, ensure_ascii=False, indent=2), flush=True)
-    response = client.chat(**request)
+    response = _decision_chat(ollama_host, label="Bounding box", **request)
 
     result = json.loads(response["message"]["content"])
 
@@ -1695,7 +2081,7 @@ def _vote_for_voxels(
 
 def _select_fitting_views(bbox_results, selected_views, rendered_info, center,
                           object_front, n_views=3):
-    """Keep the first relevant view with a bbox and space the side cameras evenly."""
+    """Keep the first grounded view and add front/profile or wider azimuth coverage."""
     valid_indices = {result["view_idx"] for result in bbox_results if result["is_found"]}
     first = next((index for index in selected_views if index in valid_indices), None)
     if first is None:
@@ -1711,7 +2097,9 @@ def _select_fitting_views(bbox_results, selected_views, rendered_info, center,
     side = np.cross(up, object_front)
     radius = np.linalg.norm(primary_eye - center)
     elevation = np.deg2rad(10.0)
-    for azimuth_deg in np.linspace(0.0, 360.0, n_views - 1, endpoint=False):
+    # With a three-view budget keep a true profile alongside the front close-up.
+    azimuths = [0.0, 90.0] if n_views == 3 else np.linspace(0.0, 360.0, n_views - 1, endpoint=False)
+    for azimuth_deg in azimuths:
         azimuth = np.deg2rad(azimuth_deg)
         horizontal = np.cos(azimuth) * object_front + np.sin(azimuth) * side
         direction = np.cos(elevation) * horizontal + np.sin(elevation) * up
@@ -1720,75 +2108,48 @@ def _select_fitting_views(bbox_results, selected_views, rendered_info, center,
     return views
 
 
+def _frame_fitting_closeups(views, base_center, base_extent, anchor_point, voxel_bounds):
+    """Keep the overview and lock the remaining cameras to the attachment region."""
+    lower = np.minimum(voxel_bounds[0], anchor_point)
+    upper = np.maximum(voxel_bounds[1], anchor_point)
+    focus_center = (lower + upper) / 2.0
+    focus_extent = float(np.clip((upper - lower).max(), base_extent * 0.30, base_extent))
+    for view in views[1:]:
+        # Preserve its direction while moving the orthographic frame onto the edit.
+        view["eye_pos"] = focus_center + (view["eye_pos"] - base_center)
+        view["camera_frame"] = (focus_center, focus_extent)
+
+
 def _initialize_scale_transform(
         base_mesh,
         new_object_mesh,
-        selected_voxels,
+        voxel_bounds,
         anchor_point,
         anchor_normal,
         penetration_ratio=0.08
 ):
-    """
-    Returns:
-        init_scale,
-        base_rotation (3x3),
-        base_translation (3,),
-        attachment_axis_local (3,)
-    """
+    """Fit the unrotated component uniformly to the voxel bounds and seat it at the anchor."""
     base_mesh = _ensure_trimesh(base_mesh)
     obj_mesh = _ensure_trimesh(new_object_mesh)
+    voxel_extent = voxel_bounds[1] - voxel_bounds[0]
+    voxel_center = voxel_bounds.mean(axis=0)
 
-    voxel_min = selected_voxels.min(axis=0)
-    voxel_max = selected_voxels.max(axis=0)
-    voxel_extent = voxel_max - voxel_min
-    voxel_center = selected_voxels.mean(axis=0)
-
-    # Use axis-aligned bounding box extents
     obj_extent = obj_mesh.extents
-    attachment_axis_idx = np.argmin(obj_extent)  # thinnest axis
-    attachment_axis_local = np.eye(3)[attachment_axis_idx]
-
-    # Align thinnest object axis with anchor normal
-    normal = _normalize(anchor_normal)
-    base_rotation = _rotation_matrix_from_vectors(
-        attachment_axis_local,
-        normal
-    )
-
-    rotated_extent = _mesh_extents_in_frame(obj_mesh, base_rotation)
-
-    # Use voxel support size as initial scale estimate
-    # robust scalar: mean of non-small extents
-    target_size = np.mean(np.sort(voxel_extent)[-2:])
-    source_size = np.mean(np.sort(rotated_extent)[-2:])
-    init_scale = float(target_size / max(source_size, 1e-8))
-
-    # Build transformed vertices only for translation estimation
-    verts = obj_mesh.vertices @ base_rotation.T
-    verts = verts * init_scale
-
-    # Tangential alignment: object center -> voxel cloud center
-    obj_center = verts.mean(axis=0)
+    nonzero_axes = obj_extent > 0.0
+    init_scale = float(np.min(voxel_extent[nonzero_axes] / obj_extent[nonzero_axes]))
+    base_rotation = np.eye(3)
+    verts = obj_mesh.vertices * init_scale
+    obj_center = obj_mesh.bounds.mean(axis=0) * init_scale
 
     normal = _normalize(anchor_normal)
-
-    # Shift along normal so object slightly penetrates the mesh
-    proj = verts @ normal
-    min_proj = proj.min()
-
-    anchor_proj = np.dot(anchor_point, normal)
     penetration = base_mesh.extents.max() * penetration_ratio
+    delta_n = np.dot(anchor_point, normal) - penetration - np.min(verts @ normal)
 
-    delta_n = (anchor_proj - penetration) - min_proj
-
-    # Tangent-plane alignment using voxel center
-    obj_center_tangent = obj_center - np.dot(obj_center, normal) * normal
-    voxel_center_tangent = voxel_center - np.dot(voxel_center, normal) * normal
-    delta_tangent = voxel_center_tangent - obj_center_tangent
-
+    delta_tangent = voxel_center - obj_center
+    delta_tangent -= np.dot(delta_tangent, normal) * normal
     base_translation = delta_tangent + delta_n * normal
 
-    return init_scale, base_rotation, base_translation, attachment_axis_local
+    return init_scale, base_rotation, base_translation
 
 
 def _transform_object_mesh(
@@ -1824,9 +2185,6 @@ def _render_scene_views_with_object(
     center = bbox.get_center()
     extent = bbox.get_max_extent()
 
-    half_size = (extent / 2.0) * frame_scale
-    aspect = 1.0
-
     renderer = o3d.visualization.rendering.OffscreenRenderer(image_size, image_size)
 
     try:
@@ -1846,10 +2204,12 @@ def _render_scene_views_with_object(
             eye = np.asarray(view["eye_pos"], dtype=float)
             up = np.asarray(view["up"], dtype=float)
 
-            renderer.scene.camera.look_at(center, eye, up)
+            target, frame_extent = view.get("camera_frame", (center, extent))
+            half_size = frame_extent * frame_scale / 2.0
+            renderer.scene.camera.look_at(target, eye, up)
             renderer.scene.camera.set_projection(
                 o3d.visualization.rendering.Camera.Projection.Ortho,
-                -half_size * aspect, half_size * aspect,
+                -half_size, half_size,
                 -half_size, half_size,
                 0.1, extent * 10.0
             )
@@ -1911,37 +2271,21 @@ def _generate_scale_candidates(center_scale, radius=0.4, n=5):
     return [float(max(1e-4, c)) for c in candidates]
 
 
-def _generate_rotation_candidates(
-        current_rotation,
-        current_translation,
-        anchor_point,
-        axis,
-        angle_step
-):
-    candidates = []
+def _bounded_scale_candidates(bounds, radius, count):
+    lower, upper = bounds["lower"], bounds["upper"]
+    if lower is None:
+        lower = upper / (1.0 + radius)
+    if upper is None:
+        upper = lower * (1.0 + radius)
+    return np.linspace(lower, upper, count + 2)[1:-1].tolist()
 
-    for angle in [-angle_step, 0, angle_step]:
-        delta_rotation = trimesh.transformations.rotation_matrix(
-            np.deg2rad(angle),
-            axis
-        )[:3, :3]
 
-        rotation = delta_rotation @ current_rotation
-
-        translation = (
-                anchor_point
-                + delta_rotation @ (current_translation - anchor_point)
-        )
-
-        candidates.append({
-            "angle": angle,
-            "rotation": rotation,
-            "translation": translation
-        })
-
-    random.shuffle(candidates)
-
-    return candidates
+def _rotate_candidate(candidate, delta_rotation, anchor_point):
+    return {
+        "rotation": delta_rotation @ candidate["rotation"],
+        "translation": anchor_point + delta_rotation @ (candidate["translation"] - anchor_point),
+        "scale": candidate["scale"],
+    }
 
 
 def _build_anchor_frame(anchor_normal, object_front=None):
@@ -2032,9 +2376,8 @@ Candidate IDs follow the order of those images, starting from 1.
                           f"images are BEFORE references matching {camera_labels}, in that order. "
                           "For replacements, use them to compare the removed part's size, direction, or placement.")
         images.extend(str(path) for _, path in before_views)
-    client = ollama.Client(host=ollama_host)
-    response = client.chat(
-        model=model_name,
+    response = _decision_chat(
+        ollama_host, label=f"{transformation} candidate selection", model=model_name,
         messages=[{"role": "system", "content": system_prompt},
                   {"role": "user", "content": f"User request:\n{user_prompt}", "images": images}],
         format="json", think=False,
@@ -2070,7 +2413,7 @@ def _run_scale_search(
         initial_radius=0.4,
         image_size=512,
         *, ollama_host, model_name, mode="selection", frame_scale=1.8, show_intermediate=True,
-        preview_size=480, save_candidate_grids=False, before_views=()
+        preview_size=480, save_candidate_grids=False, before_views=(), scale_bounds=None
 ):
     os.makedirs(output_root, exist_ok=True)
 
@@ -2090,12 +2433,16 @@ def _run_scale_search(
         iter_dir = os.path.join(output_root, f"iter_{iteration + 1:02d}")
         os.makedirs(iter_dir, exist_ok=True)
 
-        candidate_scales = _generate_scale_candidates(
-            center_scale=current_scale,
-            radius=current_radius,
-            n=n_candidates
-        )
+        if scale_bounds:
+            candidate_scales = _bounded_scale_candidates(scale_bounds, current_radius, n_candidates)
+        else:
+            candidate_scales = _generate_scale_candidates(current_scale, current_radius, n_candidates)
+            if iteration == 0:
+                candidate_scales.pop(n_candidates // 2)
         random.shuffle(candidate_scales)
+        if iteration == 0 and not scale_bounds:
+            candidate_scales.insert(0, init_scale)
+        _debug_print("Scale candidates:", candidate_scales)
 
         candidate_infos = []
         collage_paths = []
@@ -2150,6 +2497,10 @@ def _run_scale_search(
             grid_path = os.path.join(iter_dir, "all_candidates_grid.png")
             _build_candidates_grid(collage_paths, grid_path, columns=1)
 
+        if iteration == 0 and show_intermediate and not scale_bounds:
+            _debug_print("Scale candidate 1: unrotated voxel fit")
+            _show_image(collage_paths[0], preview_size)
+
         # Send the separate collages to VLM
         vlm_result = _select_best_transformation_candidate(
             candidate_collage_paths=collage_paths,
@@ -2193,123 +2544,84 @@ def _run_rotation_search(
         user_prompt,
         output_root="rotation_search",
         n_iterations=3,
-        initial_angle_step=45,
+        initial_angle_step=15,
         image_size=512,
         *, ollama_host, model_name, mode="selection", frame_scale=1.8, show_intermediate=True,
         preview_size=480, save_candidate_grids=False, before_views=()
 ):
-    current_rotation = base_rotation.copy()
-    current_translation = base_translation.copy()
-    angle_step = initial_angle_step
-
-    axes = {
-        "X": np.array([1., 0., 0.]),
-        "Y": np.array([0., 1., 0.]),
-        "Z": np.array([0., 0., 1.])
-    }
-
+    """Compare independent SO(3) samples, then refine the winner locally."""
     history = []
-    preview_handle = None
+    rng = np.random.default_rng(SEED)
+    initial = {"rotation": base_rotation, "translation": base_translation, "scale": best_scale}
 
-    for iteration in range(n_iterations):
-
-        for axis_name, axis in axes.items():
-
-            _debug_print(f"\n=== Rotation iteration {iteration + 1} ===")
-            _debug_print(f"Axis: {axis_name}")
-            _debug_print(f"Angle step: {angle_step:.2f}")
-
-            iter_dir = os.path.join(
-                output_root,
-                f"iter_{iteration + 1:02d}_{axis_name}"
+    def choose_round(name, candidates, **round_info):
+        _debug_print(f"\n=== Rotation {name} ===")
+        round_dir = Path(output_root) / name
+        round_dir.mkdir(parents=True, exist_ok=True)
+        candidates = [dict(candidate, candidate_idx=i)
+                      for i, candidate in enumerate(candidates, start=1)]
+        for candidate in candidates:
+            if "collage_path" in candidate:
+                continue
+            index = candidate["candidate_idx"]
+            transformed = _transform_object_mesh(
+                new_object_mesh, candidate["scale"], candidate["rotation"], candidate["translation"]
             )
-
-            os.makedirs(iter_dir, exist_ok=True)
-
-            candidates = _generate_rotation_candidates(
-                current_rotation=current_rotation,
-                current_translation=current_translation,
-                anchor_point=anchor_point,
-                axis=axis,
-                angle_step=angle_step
+            view_paths = _render_scene_views_with_object(
+                base_mesh, transformed, fitting_views, str(round_dir / f"candidate_{index:02d}"),
+                image_size=image_size, frame_scale=frame_scale
             )
+            collage_path = str(round_dir / f"candidate_{index:02d}.png")
+            _build_candidate_collage(view_paths, collage_path)
+            candidate.update(collage_path=collage_path, view_paths=view_paths)
 
-            collage_paths = []
+        collage_paths = [candidate["collage_path"] for candidate in candidates]
+        grid_path = None
+        if save_candidate_grids:
+            grid_path = str(round_dir / "all_candidates_grid.png")
+            _build_candidates_grid(collage_paths, grid_path, columns=1)
+        result = _select_best_transformation_candidate(
+            candidate_collage_paths=collage_paths,
+            user_prompt=user_prompt, transformation="rotation",
+            ollama_host=ollama_host, model_name=model_name, mode=mode, before_views=before_views
+        )
+        best_index = result["best_candidate"] - 1
+        best_candidate = candidates[best_index]
+        if debug and show_intermediate:
+            alternative = next(i for i in range(len(candidates)) if i != best_index)
+            for index in (best_index, alternative):
+                label = "selected" if index == best_index else "alternative"
+                _debug_print(f"Rotation candidate {index + 1} ({label})")
+                _show_image(collage_paths[index], preview_size)
 
-            for i, candidate in enumerate(candidates, start=1):
-                transformed_mesh = _transform_object_mesh(
-                    new_object_mesh=new_object_mesh,
-                    scale=best_scale,
-                    rotation_matrix=candidate["rotation"],
-                    translation=candidate["translation"]
-                )
+        history.append({
+            "phase": name, **round_info, "grid_path": grid_path, "vlm_result": result,
+            "candidate_infos": candidates, "selected_candidate": best_candidate,
+        })
+        return best_candidate
 
-                view_paths = _render_scene_views_with_object(
-                    base_mesh=base_mesh,
-                    object_mesh=transformed_mesh,
-                    fitting_views=fitting_views,
-                    output_dir=os.path.join(
-                        iter_dir, f"candidate_{i:02d}"
-                    ),
-                    image_size=image_size,
-                    frame_scale=frame_scale
-                )
-                del transformed_mesh
+    finalists = [initial]
+    for iteration in range(1, n_iterations + 1):
+        candidates = []
+        for _ in range(4):
+            delta = trimesh.transformations.random_rotation_matrix(rand=rng.random(3))[:3, :3]
+            candidates.append(_rotate_candidate(initial, delta, anchor_point))
+        finalists.append(choose_round(f"random_{iteration:02d}", candidates, iteration=iteration))
 
-                collage_path = os.path.join(
-                    iter_dir,
-                    f"candidate_{i:02d}.png"
-                )
-
-                _build_candidate_collage(
-                    image_paths=view_paths,
-                    out_path=collage_path
-                )
-
-                collage_paths.append(collage_path)
-
-                candidate["scale"] = best_scale
-                candidate["candidate_idx"] = i
-                candidate["collage_path"] = collage_path
-                candidate["view_paths"] = view_paths
-
-            grid_path = None
-            if save_candidate_grids:
-                grid_path = os.path.join(iter_dir, "all_candidates_grid.png")
-                _build_candidates_grid(collage_paths, grid_path, columns=1)
-
-            result = _select_best_transformation_candidate(
-                candidate_collage_paths=collage_paths,
-                user_prompt=user_prompt, transformation="rotation",
-                ollama_host=ollama_host, model_name=model_name, mode=mode, before_views=before_views
-            )
-
-            best_idx = int(result["best_candidate"]) - 1
-
-            if not 0 <= best_idx < len(candidates):
-                raise ValueError("Invalid candidate ID")
-
-            best_candidate = candidates[best_idx]
-            if show_intermediate:
-                preview_handle = _show_image(best_candidate["view_paths"][0], preview_size,
-                                             handle=preview_handle, live=True)
-
-            current_rotation = best_candidate["rotation"]
-            current_translation = best_candidate["translation"]
-
-            _debug_print("Selected candidate:", best_idx + 1)
-            _debug_print("Selected angle:", best_candidate["angle"])
-
-            history.append({
-                "iteration": iteration + 1,
-                "axis": axis_name,
-                "angle_step": angle_step,
-                "selected_candidate": best_candidate,
-                "candidate_infos": candidates,
-                "vlm_result": result,
-                "grid_path": grid_path
-            })
-
+    rng.shuffle(finalists)
+    best = choose_round("finalists", finalists)
+    angle_step = initial_angle_step
+    axes = np.eye(3)
+    for iteration in range(1, 3):
+        for axis_name, axis in zip(("X", "Y", "Z"), axes):
+            candidates = [best]
+            for angle in (-angle_step, angle_step):
+                delta = trimesh.transformations.rotation_matrix(np.deg2rad(angle), axis)[:3, :3]
+                candidate = _rotate_candidate(best, delta, anchor_point)
+                candidates.append(dict(candidate, angle=angle))
+            rng.shuffle(candidates)
+            best = choose_round(f"refine_{iteration:02d}_{axis_name}", candidates,
+                                iteration=iteration, axis=axis_name, angle_step=angle_step)
         angle_step *= 0.5
 
     return history

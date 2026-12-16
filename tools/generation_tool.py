@@ -22,10 +22,11 @@ WORKFLOW_OBJECT_PATH = (
 )
 
 @tool
-def generation_tool(prompt):
+def generation_tool(prompt: str, feedback: str | None = None):
     """
     Generate 3d model for given prompt
     :param prompt: the precise description of model that will be generated
+    :param feedback: correction from the verifier for a rejected component
     :return: the path of the generated 3d model
     """
     # Check the connection to local models
@@ -37,7 +38,7 @@ def generation_tool(prompt):
 
     ### 1) Prompt to image
 
-    image_path = _generate_image_from_text(prompt)
+    image_path = _generate_image_from_text(prompt, feedback)
     print("Image saved to:", image_path)
     ### 2) Image to 3d model
     return _generate_3d_object_from_image(image_path)
@@ -120,17 +121,20 @@ def _download_file(file_info, output_path="generated.png"):
 
     return output_path
 
-def _generate_image_from_text(prompt):
+def _generate_image_from_text(prompt, feedback=None):
     """
     Generates image from comfy UI for given text prompt
     :param prompt: text describing the image that should be generated
     :return: path to generated image
     """
 
-    # Insert only the standalone component name into the image prompt.
+    image_prompt = OBJECT_PART_GENERATION_PROMPT.format(part=prompt.strip())
+    if feedback and feedback.strip():
+        image_prompt += ("\nCorrect these visible features of the standalone component from the "
+                         f"previous attempt: {feedback.strip()}")
     with open(WORKFLOW_IMAGE_PATH, "r", encoding="utf-8") as f:
         workflow = json.load(f)
-        workflow["75:74"]["inputs"]["text"] = OBJECT_PART_GENERATION_PROMPT.format(part=prompt.strip())
+        workflow["75:74"]["inputs"]["text"] = image_prompt
         workflow["75:73"]["inputs"]["noise_seed"] = random.randint(0, 2**32 - 1) # for random
     response = requests.post(
     f"{COMFY_URL}/prompt",

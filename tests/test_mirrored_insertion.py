@@ -46,15 +46,17 @@ class MirroredInsertionTests(unittest.TestCase):
             base_path, component_path = root / "base.glb", root / "wheel.glb"
             scene.export(base_path)
             wheel.export(component_path)
-            reference = {"component_name": "wheel", "directions": ["left", "down"],
+            reference = {"component_name": "left_wheel", "directions": ["left", "down"],
                          "component_path": str(component_path), "base_center": [0, 0, 0],
                          "left_axis": [1, 0, 0], "front_axis": [0, 1, 0],
                          "up_axis": [0, 0, 1], "scale": 1,
                          "rotation": np.eye(3).tolist(), "translation": [-1.5, 0, -0.8]}
-            state = {"plan": [{"action": "INSERT", "target": "wheel",
+            state = {"plan": [{"action": "INSERT", "target": "right_wheel",
                               "directions": ["right", "down"], "instruction": "right wheel"}],
                      "inserted_components": [reference], "current_mesh_path": str(base_path)}
             self.assertEqual(agent.insertion_route_decision(state), "MIRROR")
+            other_part = {**state["plan"][0], "target": "right_spare_wheel"}
+            self.assertIsNone(agent.find_mirror_reference([reference], other_part))
             with patch.object(agent, "DEBUG", False), patch.object(
                 agent, "MIRRORED_INSERTION_OUTPUT_ROOT", root / "results"
             ):

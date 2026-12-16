@@ -17,10 +17,12 @@ from PIL import Image as PILImage, ImageDraw
 from langgraph.graph import StateGraph, START, END
 from tools.deletion_tool import deletion_tool
 from tools.generation_tool import generation_tool
-from tools.insertion_tool import insertion_tool, get_cached_front_view
+from tools.inference_timing import timed_chat, timed_render
+from tools.insertion_tool import INSERTION_STAGES, InsertionStageError, insertion_tool, get_cached_front_view
 from tools.mirrored_insertion_tool import mirrored_insertion_tool
 from tools.selection_tool import selection_tool
-from utils import measure_removed_region, project_masks_to_3d, render_n_views
+from tools.render_profiles import render_survey_views as render_n_views
+from utils import measure_removed_region, project_masks_to_3d
 import importlib
 import json
 import numpy as np
@@ -44,6 +46,13 @@ SELECTION_SAM_WEIGHTS_FILENAME = "sam_vit_h_4b8939.pth"
 SELECTION_SAM_WEIGHTS_URL = "https://dl.fbaipublicfiles.com/segment_anything/sam_vit_h_4b8939.pth"
 INSERTION_MODEL_NAME = "qwen4:latest"
 INSERTION_FITTING_MODEL_NAME = INSERTION_MODEL_NAME
+INSERTION_MODE = "ollama"
+INSERTION_LLAMA_SERVER_URL = "http://192.168.178.23:8080"
+INSERTION_LLAMA_SERVER_MODEL = "qwen4-q3-shield"
+INSERTION_LLAMA_SERVER_TIMEOUT = 240
+INSERTION_LLAMA_SERVER_ANCHOR_TIMEOUT = 480
+INSERTION_HYBRID_VERIFIER_MODEL_NAME = "qwen4:latest"
+INSERTION_HYBRID_VERIFIER_KEEP_ALIVE = 0
 SELECTION_TEMPERATURE = 0.1
 SELECTION_VERIFICATION_MODEL_NAME = PLAN_MODEL_NAME
 DELETION_VERIFICATION_MODEL_NAME = PLAN_MODEL_NAME
@@ -120,8 +129,8 @@ INSERTION_FITTING_FRAME_SCALE = INSERTION_FRAME_SCALE
 INSERTION_N_SCALE_CANDIDATES = 3
 INSERTION_N_SCALE_ITERATIONS = 3
 INSERTION_INITIAL_SCALE_RADIUS = 0.4
-INSERTION_N_ROTATION_ITERATIONS = 3
-INSERTION_INITIAL_ANGLE_STEP = 45
+INSERTION_N_ROTATION_ITERATIONS = 3  # independent random batches
+INSERTION_INITIAL_ANGLE_STEP = 15
 INSERTION_N_TRANSLATION_ITERATIONS = 3
 INSERTION_INITIAL_TRANSLATION_RATIO = 0.1
 INSERTION_OUTPUT_ROOT = PROJECT_ROOT / "insertion_runs"
@@ -177,11 +186,32 @@ _INSERTION_SETTINGS = (
 )
 
 
+def _hybrid_insertion_enabled() -> bool:
+    if INSERTION_MODE not in {"ollama", "hybrid"}:
+        raise ValueError(f"Unknown insertion mode: {INSERTION_MODE!r}")
+    if INSERTION_MODE == "hybrid" and not INSERTION_LLAMA_SERVER_URL.strip():
+        raise ValueError("Hybrid insertion requires INSERTION_LLAMA_SERVER_URL")
+    return INSERTION_MODE == "hybrid"
+
+
+def _insertion_verifier_settings() -> tuple[str, dict]:
+    if _hybrid_insertion_enabled():
+        return INSERTION_HYBRID_VERIFIER_MODEL_NAME, {"keep_alive": INSERTION_HYBRID_VERIFIER_KEEP_ALIVE}
+    return INSERTION_VERIFICATION_MODEL_NAME, {}
+
+
 def _tool_settings() -> dict[str, dict]:
     """Resolve agent settings at call time, including changes made after import."""
     insertion = {key: globals()["INSERTION_" + key] for key in _INSERTION_SETTINGS}
+    verifier, verifier_options = _insertion_verifier_settings()
     insertion.update(OLLAMA_HOST=OLLAMA_HOST, MODEL_NAME=INSERTION_MODEL_NAME,
                      FITTING_MODEL=INSERTION_FITTING_MODEL_NAME,
+                     VERIFICATION_MODEL=verifier, VERIFICATION_KEEP_ALIVE=verifier_options.get("keep_alive"),
+                     VERIFICATION_NUM_CTX=INSERTION_VERIFICATION_NUM_CTX,
+                     DECISION_SERVER_URL=INSERTION_LLAMA_SERVER_URL if _hybrid_insertion_enabled() else None,
+                     DECISION_SERVER_MODEL=INSERTION_LLAMA_SERVER_MODEL,
+                     DECISION_SERVER_TIMEOUT=INSERTION_LLAMA_SERVER_TIMEOUT,
+                     DECISION_SERVER_ANCHOR_TIMEOUT=INSERTION_LLAMA_SERVER_ANCHOR_TIMEOUT,
                      SELECTION_MODE=INSERTION_SELECTION_MODE, SEED=INSERTION_SEED,
                      OUTPUT_ROOT=Path(INSERTION_OUTPUT_ROOT), debug=DEBUG, SHOW_PREVIEWS=SHOW_PREVIEWS)
     return {
@@ -261,6 +291,8 @@ class AgentState(TypedDict):
     current_step: Optional[PlanStep]
     valid_masks: List[Tuple[np.ndarray, np.ndarray]]
     selection_preview_paths: List[str]
+    selection_verdict: Optional[dict]
+    selection_feedback: Optional[str]
     deletion_preview_paths: List[str]
     deletion_cleanup_context: Optional[dict]
     deletion_cleanup_boxes: List[dict]
@@ -277,10 +309,13 @@ class AgentState(TypedDict):
     current_generated_object_path: Optional[str]
     generation_candidate_path: Optional[str]
     generation_preview_paths: List[str]
+    generation_verdict: Optional[dict]
+    generation_feedback: Optional[str]
     insertion_preview_paths: List[str]
     insertion_candidate_metadata: Optional[dict]
     insertion_verdict: Optional[dict]
-    insertion_feedback: Optional[str]
+    insertion_feedback: Optional[dict[str, str]]
+    insertion_checkpoint: Optional[str]
     replacement_context: Optional[dict]
     inserted_components: List[dict]
     front_view: Optional[int]  # 1-based index among insertion base views
@@ -297,7 +332,8 @@ def make_initial_state(mesh_path: str, user_prompt: str) -> AgentState:
         initial_user_prompt=user_prompt.strip(), model_uid=path.stem,
         original_mesh_path=str(path), current_mesh_path=str(path), new_mesh_path="",
         rendered_views_pathes=[], rendered_info=[], plan=[], current_step=None,
-        valid_masks=[], selection_preview_paths=[], deletion_preview_paths=[],
+        valid_masks=[], selection_preview_paths=[], selection_verdict=None, selection_feedback=None,
+        deletion_preview_paths=[],
         deletion_cleanup_context=None, deletion_cleanup_boxes=[],
         deletion_cleanup_selected_bounds=None, deletion_cleanup_selected_vertices=None,
         deletion_cleanup_attempts=0,
@@ -305,7 +341,8 @@ def make_initial_state(mesh_path: str, user_prompt: str) -> AgentState:
         insert_tool_limit=0, generation_tool_limit=0, feature_to_remove="",
         generated_object_pathes=[], generated_object_labels={},
         current_generated_object_path=None, generation_candidate_path=None,
-        generation_preview_paths=[], insertion_preview_paths=[],
+        generation_preview_paths=[], generation_verdict=None, generation_feedback=None,
+        insertion_preview_paths=[], insertion_checkpoint=None,
         insertion_candidate_metadata=None, insertion_verdict=None, insertion_feedback=None,
         replacement_context=None, inserted_components=[],
         front_view=None,
@@ -327,15 +364,29 @@ def preprocess_model_node(state: AgentState) -> dict:
             "rendered_views_pathes": [path for _, path in views]}
 
 
+def _mirror_component_name(name: str, side: str) -> str:
+    words = re.split(r"[\s_-]+", name.strip().casefold())
+    if len(words) > 1 and words[0] == side:
+        words = words[1:]
+    elif len(words) > 1 and words[-1] == side:
+        words = words[:-1]
+    return " ".join(words)
+
+
 def find_mirror_reference(components: list[dict], step: PlanStep) -> dict | None:
     """Find the latest matching component on exactly one opposite side."""
     pairs = (("left", "right"), ("front", "back"), ("up", "down"))
+    target_directions = set(step["directions"])
     for entry in reversed(components):
-        if entry["component_name"].strip().casefold() != step["target"].strip().casefold():
+        source_directions = set(entry["directions"])
+        opposite = [(source, target) for a, b in pairs for source, target in ((a, b), (b, a))
+                    if source in source_directions and target in target_directions]
+        if len(opposite) != 1:
             continue
-        if sum((a in step["directions"] and b in entry["directions"])
-               or (b in step["directions"] and a in entry["directions"])
-               for a, b in pairs) == 1:
+        source_side, target_side = opposite[0]
+        source_name, target_name = entry["component_name"], step["target"]
+        if (source_name.strip().casefold() == target_name.strip().casefold()
+                or _mirror_component_name(source_name, source_side) == _mirror_component_name(target_name, target_side)):
             return entry
     return None
 
@@ -351,6 +402,7 @@ If the user asks to add something, create INSERT steps even when those parts are
 For multiple requested parts, create one INSERT step per part, preserving placement.
 For example, 'add two wheels to the left and right sides of a duck' requires
 two INSERT wheel steps with ['left', 'down'] and ['right', 'down'] directions.
+Use the same target name for identical or mirrored parts; put the side in directions.
 For a replacement, put the INSERT immediately after the DELETE of the old part.
 For a replacement INSERT only, add the field replaces with the exact DELETE target.
 Return an empty steps array only when the user explicitly requests no changes."""
@@ -488,7 +540,8 @@ def selection_tool_node(state: AgentState) -> dict:
     tool_input = {"input_model_uid": state["model_uid"],
                   "input_model_mesh_path": state["current_mesh_path"],
                   "feature_to_detect": feature,
-                  "rendered_info": state["rendered_info"]}
+                  "rendered_info": state["rendered_info"],
+                  "feedback": state.get("selection_feedback")}
     if DEBUG:
         print(f"Selection tool prompt: {feature}")
         masks = invoke_configured_tool("selection", tool_input)
@@ -496,17 +549,16 @@ def selection_tool_node(state: AgentState) -> dict:
         with redirect_stdout(StringIO()):
             masks = invoke_configured_tool("selection", tool_input)
     return {"feature_to_remove": feature, "valid_masks": masks,
-            "selection_preview_paths": []}
+            "selection_preview_paths": [], "selection_verdict": None}
 
 def selection_verification_node(state: AgentState) -> dict:
     if not state["valid_masks"]:
-        return {"selection_preview_paths": []}
-
+        return _selection_without_preview("No view produced a mask of the requested part.")
 
     mesh = trimesh.load(state["current_mesh_path"], force="mesh")
     colored_mesh, selected_part = project_masks_to_3d(mesh.subdivide(), state["valid_masks"])
     if len(selected_part.faces) == 0:
-        return {"selection_preview_paths": []}
+        return _selection_without_preview("The masks did not select any visible 3D surface.")
     face_colors = np.asarray(colored_mesh.visual.face_colors).copy()
     selected_faces = np.all(face_colors[:, :3] == [0, 255, 0], axis=1)
     face_colors[:] = [255, 255, 255, 255]
@@ -523,49 +575,71 @@ def selection_verification_node(state: AgentState) -> dict:
         up = np.array([0, 0, -1 if y > 0 else 1]) if abs(y) > 0.99 else np.array([0, 1, 0])
         views[f"view_{index + 1:03d}"] = (eye, up)
     if not views:
-        return {"selection_preview_paths": []}
+        return _selection_without_preview("No camera could show the selected surface for verification.")
     output_dir = AGENT_RUNS_ROOT / f"{state['model_uid']}_selection_{uuid4().hex[:8]}"
     previews = render_n_views(colored_mesh, views=views, output_dir=str(output_dir),
                               is_objaverse_model=False)
     if not DISPLAY_3D_MODELS:
         _show_preview_grid("Selected region", [path for _, path in previews])
-    return {"selection_preview_paths": [str(Path(path).resolve()) for _, path in previews]}
+    paths = [str(Path(path).resolve()) for _, path in previews]
+    if not paths:
+        return _selection_without_preview("No verification renders were produced.")
+    return {"selection_preview_paths": paths, "selection_verdict": _verify_selection(state, paths)}
 
-SELECTION_VERIFICATION_PROMPT = """You verify a proposed selection on a 3D mesh.
-Every image shows the same 3D object in white, with the selected region highlighted in green.
-Check whether the green region selects the requested part, without selecting unrelated parts.
-Return only JSON: {\"is_correct\": true or false}. If uncertain, answer false."""
 
-def selection_verification_decision(state: AgentState) -> str:
-    previews = state["selection_preview_paths"]
-    if not state["valid_masks"] or not previews:
-        return "PLAN" if state["selection_tool_limit"] + 1 >= MAX_SELECTION_ATTEMPTS else "NO"
+def _selection_without_preview(reason: str) -> dict:
+    return {"selection_preview_paths": [],
+            "selection_verdict": {"is_correct": False, "reason": reason}}
+
+SELECTION_VERIFICATION_PROMPT = """Evaluate the green selection mask on these pre-edit renders.
+The mesh geometry is still intact. Green faces are selected; white faces are unselected.
+Answer true if the green faces cover the visible target part across the views and leave
+unrelated parts unselected. The target should still be present and should be green.
+Answer false if visible parts of the target are white or unrelated parts are green.
+In reason, describe what the mask covers and name any extra or missing regions.
+For example: "The head is covered correctly, but the belly is also green.
+Keep the head selected and exclude the belly."
+If uncertain, identify the part of the mask you cannot evaluate.
+Return only JSON with is_correct (boolean) and reason (a short explanation)."""
+
+def _verify_selection(state: AgentState, previews: list[str]) -> dict:
     response = ollama.Client(host=OLLAMA_HOST).chat(
         model=SELECTION_VERIFICATION_MODEL_NAME,
         messages=[{"role": "system", "content": SELECTION_VERIFICATION_PROMPT},
                   {"role": "user", "content":
-                   f"Requested part: {state['feature_to_remove']}\n{state['plan'][0]['instruction']}",
+                   f"Target part to highlight in green: {state['feature_to_remove']}",
                    "images": previews}],
-        format="json", options={"temperature": 0.0, "num_ctx": SELECTION_VERIFICATION_NUM_CTX},
+        format={"type": "object",
+                "properties": {"is_correct": {"type": "boolean"}, "reason": {"type": "string"}},
+                "required": ["is_correct", "reason"]},
+        options={"temperature": 0.0, "num_ctx": SELECTION_VERIFICATION_NUM_CTX},
     )
     if DEBUG:
         print(f"Selection verification VLM response: {response['message']['content']}")
     result = json.loads(response["message"]["content"])
-    if not isinstance(result, dict) or type(result.get("is_correct")) is not bool:
+    if (not isinstance(result, dict) or type(result.get("is_correct")) is not bool
+            or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
         raise ValueError(f"Invalid selection verification response: {result!r}")
-    if result["is_correct"]:
+    return result
+
+
+def selection_verification_decision(state: AgentState) -> str:
+    if state["selection_verdict"]["is_correct"]:
         return "YES"
     return "PLAN" if state["selection_tool_limit"] + 1 >= MAX_SELECTION_ATTEMPTS else "NO"
 
 def selection_limit_reset_for_plan_node(state: AgentState) -> dict:
     return {"selection_tool_limit": 0, "deletion_tool_limit": 0,
-            "reason_for_plan_remake": f"Could not select {state['feature_to_remove']} after repeated attempts"}
+            "selection_feedback": None, "selection_verdict": None,
+            "reason_for_plan_remake": (f"Could not select {state['feature_to_remove']} after repeated attempts: "
+                                      f"{state['selection_verdict']['reason']}")}
 
 def increment_selection_tool_limit(state: AgentState) -> dict:
-    return {"selection_tool_limit": state["selection_tool_limit"] + 1}
+    return {"selection_tool_limit": state["selection_tool_limit"] + 1,
+            "selection_feedback": state["selection_verdict"]["reason"]}
 
 def restart_selection_tool_limit_node(state: AgentState) -> dict:
-    return {"selection_tool_limit": 0}
+    return {"selection_tool_limit": 0, "selection_feedback": None, "selection_verdict": None}
 
 def deletion_tool_node(state: AgentState) -> dict:
     step = state["plan"][0]
@@ -597,6 +671,7 @@ def deletion_tool_verification_node(state: AgentState) -> dict:
     if not rendered:
         raise RuntimeError(f"No verification views for {candidate_path}")
     paths = [str(Path(path).resolve()) for _, path in rendered]
+    _show_mesh_preview("Deletion candidate", mesh, paths)
     return {"deletion_preview_paths": paths}
 
 DELETION_VERIFICATION_PROMPT = """Verify a deletion from a 3D object.
@@ -655,10 +730,12 @@ def insertion_limit_exceeded_decision(state: AgentState) -> str:
     return "YES" if state["insert_tool_limit"] >= MAX_INSERTION_ATTEMPTS else "NO"
 
 def insertion_limit_reset_for_plan_node(state: AgentState) -> dict:
-    reason = "Insertion failed after the maximum number of attempts"
-    if state.get("insertion_feedback"):
-        reason += f": {state['insertion_feedback']}"
+    reason = "Insertion could not be verified"
+    verdict = state.get("insertion_verdict") or {}
+    if verdict.get("reason"):
+        reason += f". {verdict['reason']}"
     return {"insert_tool_limit": 0, "insertion_feedback": None, "insertion_verdict": None,
+            "insertion_checkpoint": None, "insertion_candidate_metadata": None,
             "reason_for_plan_remake": reason}
 
 OBJECT_REUSE_PROMPT = """You select a previously generated 3D component for an insertion step.
@@ -733,8 +810,10 @@ def generation_tool_node(state: AgentState) -> dict:
     if not prompt:
         raise ValueError("INSERT step has an empty component target")
     tool_input = {"prompt": prompt}
+    if state.get("generation_feedback"):
+        tool_input["feedback"] = state["generation_feedback"]
     if DEBUG:
-        print(f"Generation tool prompt: {prompt}")
+        print(f"Generation tool input: {tool_input}")
         result_path = invoke_configured_tool("generation", tool_input)
     else:
         with redirect_stdout(StringIO()):
@@ -747,14 +826,17 @@ def generation_tool_node(state: AgentState) -> dict:
 def generation_tool_verification_node(state: AgentState) -> dict:
     candidate = state["generation_candidate_path"]
     if not candidate:
-        return {"generation_preview_paths": []}
+        return {"generation_preview_paths": [], "generation_verdict": {
+            "is_correct": False, "reason": "Generation returned no component"}}
     mesh = trimesh.load(candidate, force="scene")
     output_dir = AGENT_RUNS_ROOT / f"generation_check_{uuid4().hex[:8]}"
-    rendered = render_n_views(mesh, n_views=GENERATION_VERIFICATION_VIEWS, output_dir=str(output_dir),
-                              is_objaverse_model=False)
+    rendered = timed_render(
+        render_n_views, mesh, n_views=GENERATION_VERIFICATION_VIEWS, output_dir=str(output_dir),
+        is_objaverse_model=False, label="Generation verification views", debug=DEBUG,
+    )
     paths = [str(Path(path).resolve()) for _, path in rendered]
     _show_mesh_preview("Generated component", candidate, paths)
-    return {"generation_preview_paths": paths}
+    return {"generation_preview_paths": paths, "generation_verdict": _verify_generation(state, paths)}
 
 GENERATION_VERIFICATION_PROMPT = """Verify the shape of one standalone 3D component.
 All images show this component from different angles. Decide whether the visible
@@ -762,42 +844,45 @@ geometry matches the requested component name. Evaluate only the component itsel
 Base objects, assembly, placement and attachment are outside this check.
 Do not reject a valid component because another object is absent from the images.
 Return only JSON: {"is_correct": true or false, "reason": "brief explanation of the decision"}.
-If uncertain, answer false and explain why."""
+On rejection, describe the specific visible features the next generated component
+should have, using positive, actionable wording. If uncertain, explain why."""
+
+def _verify_generation(state: AgentState, paths: list[str]) -> dict:
+    if not paths:
+        return {"is_correct": False, "reason": "No views rendered for the generated component"}
+    response = timed_chat(
+        ollama.Client(host=OLLAMA_HOST), label="Generation verification", debug=DEBUG,
+        model=GENERATION_VERIFICATION_MODEL_NAME,
+        messages=[{"role": "system", "content": GENERATION_VERIFICATION_PROMPT},
+                  {"role": "user", "content": f"Component to verify: {state['plan'][0]['target']}",
+                   "images": paths}],
+        format="json", options={"temperature": 0.0, "num_ctx": GENERATION_VERIFICATION_NUM_CTX},
+    )
+    result = json.loads(response["message"]["content"])
+    if (not isinstance(result, dict) or type(result.get("is_correct")) is not bool
+            or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
+        raise ValueError(f"Invalid generation verification response: {result!r}")
+    if DEBUG:
+        print(f"Generation verification: {result['is_correct']}; reason: {result['reason']}")
+    return result
 
 def generation_tool_verification_decision(state: AgentState) -> str:
-    paths = state["generation_preview_paths"]
-    if not state["generation_candidate_path"] or not paths:
-        approved = False
-    else:
-        step = state["plan"][0]
-        response = ollama.Client(host=OLLAMA_HOST).chat(
-            model=GENERATION_VERIFICATION_MODEL_NAME,
-            messages=[{"role": "system", "content": GENERATION_VERIFICATION_PROMPT},
-                      {"role": "user", "content":
-                       f"Component to verify: {step['target']}",
-                       "images": paths}],
-            format="json", options={"temperature": 0.0,
-                                    "num_ctx": GENERATION_VERIFICATION_NUM_CTX},
-        )
-        result = json.loads(response["message"]["content"])
-        if (not isinstance(result, dict) or type(result.get("is_correct")) is not bool
-                or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
-            raise ValueError(f"Invalid generation verification response: {result!r}")
-        if DEBUG:
-            print(f"Generation verification: {result['is_correct']}; reason: {result['reason']}")
-        approved = result["is_correct"]
-    if approved:
+    if state["generation_verdict"]["is_correct"]:
         return "YES"
     return ("PLAN" if state["generation_tool_limit"] + 1 >= MAX_GENERATION_ATTEMPTS
             else "NO")
 
 def generation_limit_increment_node(state: AgentState) -> dict:
-    return {"generation_tool_limit": state["generation_tool_limit"] + 1}
+    return {"generation_tool_limit": state["generation_tool_limit"] + 1,
+            "generation_feedback": (state["generation_verdict"]["reason"]
+                                    if state["generation_preview_paths"] else state.get("generation_feedback"))}
 
 def generation_limit_reset_for_plan_node(state: AgentState) -> dict:
     return {"generation_tool_limit": 0, "generation_candidate_path": None,
             "generation_preview_paths": [], "current_generated_object_path": None,
-            "reason_for_plan_remake": "No suitable component was generated after repeated attempts"}
+            "generation_verdict": None, "generation_feedback": None,
+            "reason_for_plan_remake": ("No suitable component was generated after repeated attempts. "
+                                       + state["generation_verdict"]["reason"])}
 
 def restart_generation_tool_limit_node(state: AgentState) -> dict:
     candidate = state["generation_candidate_path"]
@@ -813,7 +898,8 @@ def restart_generation_tool_limit_node(state: AgentState) -> dict:
             "generated_object_labels": {**state["generated_object_labels"],
                                         accepted_path: state["plan"][0]["target"]},
             "current_generated_object_path": accepted_path,
-            "generation_candidate_path": None, "generation_preview_paths": []}
+            "generation_candidate_path": None, "generation_preview_paths": [],
+            "generation_verdict": None, "generation_feedback": None}
 
 def _replacement_for_step(state: AgentState, step: PlanStep) -> dict | None:
     context = state.get("replacement_context")
@@ -834,6 +920,7 @@ def insertion_tool_node(state: AgentState) -> dict:
     if not directions or any(direction not in ALLOWED_INSERTION_DIRECTIONS for direction in directions):
         raise ValueError(f"Invalid insertion directions: {directions!r}")
     replacement = _replacement_for_step(state, step)
+    decision_server = INSERTION_LLAMA_SERVER_URL if _hybrid_insertion_enabled() else None
     tool_input = {"initial_model_path": state["current_mesh_path"],
                   "object_to_add_path": component_path,
                   "directions": directions,
@@ -842,6 +929,7 @@ def insertion_tool_node(state: AgentState) -> dict:
                   "front_view": state.get("front_view"),
                   "return_metadata": True,
                   "feedback": state.get("insertion_feedback"),
+                  "checkpoint_path": state.get("insertion_checkpoint"),
                   "reference_model_path": state.get("original_mesh_path"),
                   "removed_part_name": replacement["target"] if replacement else None,
                   "removed_part_bounds": replacement["bounds"] if replacement else None}
@@ -853,6 +941,11 @@ def insertion_tool_node(state: AgentState) -> dict:
         else:
             with redirect_stdout(StringIO()):
                 result = invoke_configured_tool("insertion", tool_input)
+    except InsertionStageError as exc:
+        return {"new_mesh_path": "", "insertion_preview_paths": [], "insertion_candidate_metadata": None,
+                "insertion_checkpoint": exc.checkpoint,
+                "insertion_verdict": exc.verdict(state.get("insertion_feedback")),
+                "front_view": state.get("front_view") or get_cached_front_view(state["current_mesh_path"], decision_server)}
     except ValueError as exc:
         if not str(exc).startswith(("No surface anchor found:", "No valid fitting views:",
                                     "Could not determine front view:")):
@@ -861,7 +954,8 @@ def insertion_tool_node(state: AgentState) -> dict:
             print(f"Insertion failed: {exc}")
         return {"new_mesh_path": "", "insertion_preview_paths": [],
                 "insertion_candidate_metadata": None,
-                "front_view": state.get("front_view") or get_cached_front_view(state["current_mesh_path"])}
+                "insertion_verdict": {"is_correct": False, "reason": str(exc), "feedback": {}},
+                "front_view": state.get("front_view") or get_cached_front_view(state["current_mesh_path"], decision_server)}
     if not isinstance(result, dict) or type(result.get("front_view")) is not int:
         raise ValueError(f"Insertion tool returned invalid metadata: {result!r}")
     result_path = result.get("mesh_path")
@@ -870,6 +964,8 @@ def insertion_tool_node(state: AgentState) -> dict:
     return {"new_mesh_path": str(Path(result_path).resolve()),
             "insertion_candidate_metadata": {**result["insertion_metadata"],
                                               "component_path": str(Path(component_path).resolve())},
+            "insertion_checkpoint": result["insertion_metadata"].get("checkpoint_path"),
+            "insertion_verdict": None,
             "front_view": result["front_view"],
             "insertion_preview_paths": []}
 
@@ -895,19 +991,23 @@ def mirrored_insertion_tool_node(state: AgentState) -> dict:
         raise FileNotFoundError(f"Mirrored insertion did not produce a mesh: {path}")
     return {"new_mesh_path": str(path),
             "insertion_candidate_metadata": result["insertion_metadata"],
+            "insertion_checkpoint": None, "insertion_verdict": None,
             "insertion_preview_paths": []}
 
 def insertion_tool_verification_node(state: AgentState) -> dict:
     if not state["new_mesh_path"]:
         return {"insertion_preview_paths": [],
-                "insertion_verdict": {"is_correct": False, "reason": "No insertion mesh was produced"}}
+                "insertion_verdict": state.get("insertion_verdict") or {
+                    "is_correct": False, "reason": "No insertion mesh was produced", "feedback": {}}}
     mesh_path = Path(state["new_mesh_path"]).resolve()
     if not mesh_path.is_file():
         raise FileNotFoundError(f"Inserted mesh not found: {mesh_path}")
     mesh = trimesh.load(str(mesh_path), force="scene")
     output_dir = mesh_path.parent / f"insertion_verification_{uuid4().hex[:8]}"
-    rendered = render_n_views(mesh, n_views=INSERTION_VERIFICATION_VIEWS, output_dir=str(output_dir),
-                              is_objaverse_model=False)
+    rendered = timed_render(
+        render_n_views, mesh, n_views=INSERTION_VERIFICATION_VIEWS, output_dir=str(output_dir),
+        is_objaverse_model=False, label="Final insertion verification views", debug=DEBUG,
+    )
     paths = [str(Path(path).resolve()) for _, path in rendered]
     if not paths:
         raise RuntimeError(f"No verification views for {mesh_path}")
@@ -917,12 +1017,34 @@ def insertion_tool_verification_node(state: AgentState) -> dict:
 INSERTION_VERIFICATION_PROMPT = """Verify an insertion into a 3D object.
 The images show the edited mesh from different sides. Confirm that the requested
 component was added at the specified location and that the result looks coherent.
-Check placement, orientation, and visible contact separately. For a replacement,
+Check size, orientation, and placement separately. For a replacement,
 use the BEFORE reference to compare the location and direction of the removed part.
-Inspect the contact area from the side for gaps and excessive overlap. In the reason,
-identify the specific correction needed if the insertion fails.
-Return only JSON: {\"is_correct\": true or false, \"reason\": \"brief explanation of the decision\"}.
-If uncertain, answer false and explain why."""
+Accept a plausible result that satisfies the requested edit. Reject only a clear
+mismatch that materially affects the result. Accept a small visible gap or shallow
+overlap when the part is visibly associated with the intended region. Exact surface
+contact is optional unless the user expressly requires it. If contact is ambiguous
+but placement is plausible, accept. Reject for separation only when multiple views
+show a substantial gap that makes the component look clearly displaced.
+Return is_correct, a brief overall reason, and a feedback object with the keys
+anchor, voxel, scale, rotation, translation. A non-empty value is an actionable
+correction for that stage alone. Use scale only for proportions, rotation only for
+facing and tilt, translation for position, attachment gaps and excessive overlap.
+Use anchor only if the intended attachment region itself was missed and voxel only
+if the initial target volume is visibly the source of the problem. Leave a key
+empty when there is no evidence for that correction. Assign each defect to its
+primary stage. Where possible, name the affected view and say which way to move
+the part to address a placement defect. On acceptance leave all feedback empty."""
+
+INSERTION_VERDICT_FORMAT = {
+    "type": "object",
+    "properties": {
+        "is_correct": {"type": "boolean"}, "reason": {"type": "string"},
+        "feedback": {"type": "object", "properties": {
+            stage: {"type": "string"} for stage in INSERTION_STAGES},
+            "required": list(INSERTION_STAGES)},
+    },
+    "required": ["is_correct", "reason", "feedback"],
+}
 
 def _verify_insertion(state: AgentState, paths: list[str]) -> dict:
     step = state["plan"][0]
@@ -939,8 +1061,14 @@ def _verify_insertion(state: AgentState, paths: list[str]) -> dict:
     replacement = _replacement_for_step(state, step)
     if replacement:
         reference_note += f"\nThe part being replaced is: {replacement['target']}."
-    response = ollama.Client(host=OLLAMA_HOST).chat(
-        model=INSERTION_VERIFICATION_MODEL_NAME,
+    if metadata.get("geometry_seeded_replacement"):
+        reference_note += ("\nThis replacement was initialized using the removed geometry. "
+                           "Use translation for visible placement and contact defects. "
+                           "There is no predicted anchor or voxel stage in this branch.")
+    verifier, verifier_options = _insertion_verifier_settings()
+    response = timed_chat(
+        ollama.Client(host=OLLAMA_HOST), label="Final insertion verification", debug=DEBUG,
+        model=verifier,
         messages=[{"role": "system", "content": INSERTION_VERIFICATION_PROMPT},
                   {"role": "user", "content":
                    f"Added component: {step['target']}\nDirections: {', '.join(step['directions'])}\n"
@@ -949,15 +1077,21 @@ def _verify_insertion(state: AgentState, paths: list[str]) -> dict:
                       "matching component. Check that the result is coherent."
                       if (state.get("insertion_candidate_metadata") or {}).get("mirrored") else ""),
                    "images": [*reference_views, *result_views, *paths]}],
-        format="json", options={"temperature": 0.0,
+        format=INSERTION_VERDICT_FORMAT, options={"temperature": 0.0,
                                 "num_ctx": INSERTION_VERIFICATION_NUM_CTX},
+        **verifier_options,
     )
     result = json.loads(response["message"]["content"])
     if (not isinstance(result, dict) or type(result.get("is_correct")) is not bool
             or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
         raise ValueError(f"Invalid insertion verification response: {result!r}")
+    corrections = result.get("feedback")
+    if not isinstance(corrections, dict):
+        raise ValueError(f"Invalid insertion verification feedback: {corrections!r}")
+    result["feedback"] = {stage: value.strip() for stage in INSERTION_STAGES
+                          if isinstance(value := corrections.get(stage), str) and value.strip()}
     if DEBUG:
-        print(f"Insertion verification: {result['is_correct']}; reason: {result['reason']}")
+        print(f"Insertion verification: {result}")
     return result
 
 
@@ -966,8 +1100,11 @@ def insertion_tool_verification_decision(state: AgentState) -> str:
 
 
 def insertion_limit_node(state: AgentState) -> dict:
-    return {"insert_tool_limit": state["insert_tool_limit"] + 1,
-            "insertion_feedback": state["insertion_verdict"]["reason"]}
+    feedback = state["insertion_verdict"].get("feedback", {})
+    mirrored = (state.get("insertion_candidate_metadata") or {}).get("mirrored")
+    return {"insert_tool_limit": (state["insert_tool_limit"] + 1
+                                  if feedback or mirrored else MAX_INSERTION_ATTEMPTS),
+            "insertion_feedback": feedback}
 
 def apply_insertion_tool_result(state: AgentState) -> dict:
     step = state["plan"][0]
@@ -992,7 +1129,7 @@ def apply_insertion_tool_result(state: AgentState) -> dict:
             "inserted_components": [*state.get("inserted_components", []),
                                     state["insertion_candidate_metadata"]],
             "insertion_candidate_metadata": None, "insertion_verdict": None,
-            "insertion_feedback": None,
+            "insertion_feedback": None, "insertion_checkpoint": None,
             "replacement_context": (None if _replacement_for_step(state, step)
                                     else state.get("replacement_context")),
             "insertion_preview_paths": []}
@@ -1003,6 +1140,7 @@ def insertion_route_decision(state: AgentState) -> str:
     step = state["plan"][0]
     reference = find_mirror_reference(state.get("inserted_components", []), step)
     return ("MIRROR" if reference and reference.get("component_path")
+            and state.get("insert_tool_limit", 0) == 0
             and not state.get("insertion_feedback") else "STANDARD")
 
 
